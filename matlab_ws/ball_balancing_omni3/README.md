@@ -111,6 +111,12 @@ LQIゲインは `ballbotRobustTorqueGains` が設計します。実測トルク�
 | `ballbotWheelRateFromDisplacement.m` | `Controller/WheelSpeedSensing` | 車輪回転変位を5 ms後退差分して回転速度を算出 |
 | `ballbotEstimatorStep.m` / `ballbotEstimatorUpdate.m` | `Controller/StateEstimator` | IMU・エンコーダー融合、ボール回転・相対位置・ヨー軸ジャイロバイアス推定 |
 | `ballbotEstimatorInitialState.m` | 初期値式 | 推定器14状態の初期値 |
+| `ballbotCaptureRead.m` / `ballbotCaptureAlign.m` | オフライン解析 | issue-15 `bbimu` キャプチャの厳密検証・SI変換・欠落検出・IMU/context時刻整列 |
+| `ballbotVibrationAnalyze.m` | オフライン解析 | Welch PSD・スペクトログラム・帯域RMS・200Hz単純間引き折り返し推定・車輪速度次数追従 |
+| `ballbotZeroPhaseLowpass.m` | オフライン解析 | 対称FIRによるゼロ位相ローパス（Toolbox非依存） |
+| `ballbotReferenceAttitude.m` | オフライン解析 | 全サンプルジャイロ積分＋ゼロ位相平滑加速度による非因果参照姿勢 |
+| `ballbotEstimatorReplay.m` | オフライン解析 | 任意パラメーター・前処理で `ballbotEstimatorStep` を再生し参照姿勢との傾斜誤差を評価 |
+| `ballbotCaptureReport.m` | オフライン解析 | キャプチャ入力から図・CSV数値表・`report.md` を自動生成 |
 | `ballbotTruthGate.m` | `Controller/TruthGate`（診断用） | `p.estimator.truthFeedbackEnabled` 時に推定値をプラント真値で置換 |
 | `ballbotYawBiasStartupGuard.m` | `BalanceController` 内関数から呼出し | バイアス収束までヨー制御だけを抑止する準備完了ラッチ |
 | `ballbotLqiControllerUpdate.m` | `Controller/BalanceController/LqiController` | モード管理・トルクLQI本体・fullplant経路のディスパッチ |
@@ -134,6 +140,74 @@ LQIゲインは `ballbotRobustTorqueGains` が設計します。実測トルク�
 | `scratch_ksweep.m` | 検証用エントリポイント | 接触剛性掃引（hold/cycle/v040/roll10 を各剛性点で実行）— 剛性ロバスト性の受入マトリクス |
 
 推定器の内部状態は14要素で、末尾にヨー軸ジャイロバイアス推定値と低運動継続時間を保持します。制御器へ渡す`estimate`は13要素（モデル内のestimateバスは固定14幅で末尾は未使用パッド）で、4～6番目をバイアス補正後の機体角速度とします。バイアス推定値、学習許可、継続時間は診断信号として扱います。起動時はバイアス収束までヨートルクだけを抑止し、明示的なヨー指令は抑止をバイパスします。
+
+## 実機キャプチャの振動解析・オフライン再生
+
+issue-15 の `bbimu` テキストキャプチャを読み込み、振動解析、200 Hz 単純間引きの折り返し推定、車輪速度連動成分の同定、非因果の参照姿勢推定、`ballbotEstimatorStep` のオフライン再生までを一連の MATLAB 関数で実行できます。`ballbotCaptureReport` はキャプチャファイルだけを入力として、図、CSV 数値表、`report.md` を自動生成します。
+
+```matlab
+cd matlab_ws/ball_balancing_omni3
+
+captureFile = "capture.log";
+report = ballbotCaptureReport(captureFile, "capture_report");
+
+% 個別に確認する場合
+capture = ballbotCaptureRead(captureFile);
+aligned = ballbotCaptureAlign(capture);
+analysis = ballbotVibrationAnalyze(capture);
+reference = ballbotReferenceAttitude(capture);
+replay = ballbotEstimatorReplay(capture, reference);
+```
+
+### キャプチャリーダと時刻整列
+
+`ballbotCaptureRead` は `imu,` / `ctx,` / `bbimu,` で始まる行だけを解釈するため、シェルのプロンプトや状態表示が混入したログをそのまま入力できます。version、キー順、列数、整数表現、int16 範囲、`t_us` の増加、`seq` の 0 起算と単調性を検証し、加速度・ジャイロの int16 LSB をメタ情報のスケールで SI 単位へ変換します。
+
+`seq` の飛び、終端レコードの `samples` と行数の差、タイムスタンプ間隔の異常はデータ品質情報として `capture.diagnostics` に記録します。`ballbotCaptureAlign` は各 IMU 行の `ctx_seq` を context 行へ対応付け、`imuToCtxTimeOffset`、IMU グリッドへ保持した車輪速度、各 context 時刻に直近/最寄りの IMU 行番号を返します。
+
+### 振動解析の出力
+
+`ballbotVibrationAnalyze` は Signal Processing Toolbox に依存しない Welch / STFT 実装で次を計算します。
+
+- 加速度・ジャイロ各軸の片側 PSD（加速度 `(m/s^2)^2/Hz`、ジャイロ `(rad/s)^2/Hz`）
+- 加速度・ジャイロ各軸のスペクトログラム
+- 0.5–5 / 5–30 / 30–100 / 100–416 Hz の軸別帯域 RMS（`analysis.accelBandRms`、`analysis.gyroBandRms`）
+- 200 Hz 単純間引きで 0–100 Hz に現れる折り返し PSD、電力、RMS、折り返しピーク周波数（`analysis.alias`）
+- 車輪回転周波数 `abs(wheelRate)/(2*pi)` の 1–4 次成分に対する追従率、局所ピーク突出量、周波数相関（`analysis.wheelTracking.table`）
+
+折り返し推定は、100 Hz を超えて IMU Nyquist までに観測された電力を 200 Hz 周期で折り返し、0–100 Hz のどの周波数へ入るかを示します。車輪速度が一定で周波数相関が統計的に定義できない場合は、追従率と突出量で連動性を確認できます。
+
+### 参照姿勢と推定器オフライン再生
+
+`ballbotReferenceAttitude` は全 IMU サンプルのジャイロを台形近似クォータニオン積分し、加速度ベクトルをゼロ位相 FIR で平滑化して得られるロール/ピッチを低周波補正へ使います。補正もゼロ位相のため過去・未来の両方を使う非因果推定であり、オフライン比較用の位相歪みのない参照を得られます。加速度は大きな並進加速度のある区間では重力だけを表さないため、この参照は小/中程度の傾斜で準静的成分を比較する用途に適しています。ヨーは加速度で観測できないためジャイロ積分値を保持します。
+
+`ballbotEstimatorReplay` は context の `seq` を正しい時間位置へ置いた 200 Hz グリッドを作り、高レート IMU を選択して、インターフェースを変えずに `ballbotEstimatorStep` を逐次再生します。既定では各 context 時刻以前の最新 IMU 値を使い、初期姿勢は参照姿勢の先頭に合わせます。出力の `replay.errorSummary` にはヨーに不変な傾斜誤差（推定・参照それぞれの body z 軸がなす角）の RMS・最大値・平均値・最終値が rad/deg で入ります。`ctx` に記録された実機姿勢と参照姿勢の差も `replay.onboardErrorSummary` で比較できます。
+
+パラメーターと前処理は再生側から変更できます。
+
+```matlab
+options = struct();
+options.parameterOverrides = { ...
+    'estimator.ekf.accelGate', 0.20; ...
+    'estimator.ekf.gyroRateGate', 0.18};
+options.accelFilterHz = 100;
+options.gyroFilterHz = 100;
+options.filterMode = "causal";       % "zero-phase" も選択可
+options.imuSampleMethod = "linear";  % "previous" / "nearest" / "linear"
+replayFiltered = ballbotEstimatorReplay(capture, reference, options);
+```
+
+さらに自由度が必要な場合は `options.preprocessFcn` に関数ハンドルを指定します。入力は高レート IMU の `time`、`accel`、`gyro`、`sampleRateHz` を持つ構造体で、同じサンプル数と 3 軸形状を保つ構造体を返します。関数ハンドルによる前処理は内蔵プリフィルターの後、200 Hz グリッドへの間引き前に適用されます。
+
+### レポート出力
+
+`ballbotCaptureReport` の出力ディレクトリには、時系列、PSD、加速度スペクトログラム、折り返し PSD、車輪速度次数オーバーレイ、姿勢再生比較の PNG が生成されます。数値表は `summary.csv`、`band_rms.csv`、`aliasing.csv`、`wheel_tracking.csv`、`replay_error.csv`、`sequence_gaps.csv` に保存され、`report.md` が概要と図表リンクを示します。戻り値 `report.analysis`、`report.reference`、`report.replay` から同じ結果を数値のまま再利用できます。
+
+合成データの回帰テストは次で実行できます。
+
+```matlab
+runtests("tests/ballbotCaptureAnalysisTest.m")
+```
 
 ## 実行
 
