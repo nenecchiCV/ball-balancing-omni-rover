@@ -44,6 +44,25 @@ classdef ballbotCaptureAnalysisTest < matlab.unittest.TestCase
                 AbsTol=1.0e-12);
         end
 
+        function testReaderAcceptsUnassociatedContextReferences(testCase)
+            spec = ballbotCaptureAnalysisTest.defaultSpec(0.2);
+            spec.unassociatedCtxSeq = true;
+            filePath = ballbotCaptureAnalysisTest.writeSyntheticCapture( ...
+                testCase.TempFolder, 'unassociated.csv', spec);
+            capture = ballbotCaptureRead(filePath);
+            aligned = ballbotCaptureAlign(capture);
+
+            testCase.verifyTrue(all(capture.imu.ctxSeq == -1));
+            testCase.verifyEqual( ...
+                capture.diagnostics.ctxReference.unassociatedCount, ...
+                numel(capture.imu.ctxSeq));
+            testCase.verifyEqual( ...
+                aligned.diagnostics.validCtxReferenceCount, 0);
+            testCase.verifyEqual( ...
+                aligned.diagnostics.missingCtxReferenceCount, 0);
+            testCase.verifyTrue(all(isnan(aligned.imuToCtxIndex)));
+        end
+
         function testReaderDetectsMissingSequences(testCase)
             spec = ballbotCaptureAnalysisTest.defaultSpec(0.2);
             spec.dropImuSeq = [10, 11];
@@ -231,6 +250,7 @@ classdef ballbotCaptureAnalysisTest < matlab.unittest.TestCase
             spec.dropImuSeq = zeros(0, 1);
             spec.dropCtxSeq = zeros(0, 1);
             spec.forceMalformed = false;
+            spec.unassociatedCtxSeq = false;
             spec.rngSeed = 7;
         end
 
@@ -281,6 +301,9 @@ classdef ballbotCaptureAnalysisTest < matlab.unittest.TestCase
             ctxTUs = round(ctxTimeIdeal*1.0e6);
             imuCtxSeq = min(max(floor(imuTimeIdeal*spec.contextRateHz), ...
                 0), contextCount - 1);
+            if spec.unassociatedCtxSeq
+                imuCtxSeq(:) = -1;
+            end
 
             streamTime = [imuTUs; ctxTUs];
             streamType = [ones(sampleCount, 1); 2*ones(contextCount, 1)];

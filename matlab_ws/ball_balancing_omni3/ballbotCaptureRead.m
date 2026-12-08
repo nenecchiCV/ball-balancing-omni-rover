@@ -91,7 +91,7 @@ for lineIndex = 1:numel(lines)
         values(9) = parseInteger(tokens{10}, lineIndex, 'flags', ...
             0, 4294967295);
         values(10) = parseInteger(tokens{11}, lineIndex, 'ctx_seq', ...
-            0, 2^53 - 1);
+            -1, 2^53 - 1);
         [firstTimestamp, lastTimestamp] = checkGlobalTimestamp( ...
             values(1), firstTimestamp, lastTimestamp, lineIndex);
         imuCount = imuCount + 1;
@@ -261,13 +261,25 @@ validateSequenceOrdering(ctxSeq, ctxLineNumber, 'ctx');
 maxCtxSeq = max(ctxSeq);
 ctxSeqPresent = false(maxCtxSeq + 1, 1);
 ctxSeqPresent(ctxSeq + 1) = true;
-knownReference = imuRaw(:, 10) <= maxCtxSeq;
-referencedButMissing = knownReference & ...
-    ~ctxSeqPresent(min(imuRaw(:, 10), maxCtxSeq) + 1);
+associatedReference = imuRaw(:, 10) >= 0;
+referencedSeq = imuRaw(associatedReference, 10);
+missingReferenceCount = 0;
+futureReferenceCount = 0;
+maxReferencedSeq = -1;
+if ~isempty(referencedSeq)
+    maxReferencedSeq = max(referencedSeq);
+    knownReference = referencedSeq <= maxCtxSeq;
+    knownSeq = referencedSeq(knownReference);
+    if ~isempty(knownSeq)
+        missingReferenceCount = nnz(~ctxSeqPresent(knownSeq + 1));
+    end
+    futureReferenceCount = nnz(~knownReference);
+end
 ctxReference = struct( ...
-    'missingCount', nnz(referencedButMissing), ...
-    'futureCount', nnz(~knownReference), ...
-    'maxReferencedSeq', max(imuRaw(:, 10)));
+    'unassociatedCount', nnz(~associatedReference), ...
+    'missingCount', missingReferenceCount, ...
+    'futureCount', futureReferenceCount, ...
+    'maxReferencedSeq', maxReferencedSeq);
 
 capture = struct();
 capture.filePath = filePath;
