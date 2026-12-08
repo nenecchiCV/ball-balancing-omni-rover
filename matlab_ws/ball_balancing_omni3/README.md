@@ -28,6 +28,17 @@
 
 検証結果（同一パラメーター・同一プラント）: **hold 5 s maxTilt 0.0176・50 s cycle 完走 maxTilt 0.0226・0.40 m/s 定速完走 maxTilt 0.0194・10° ロール 40 s 完走**（rev1 の同条件 39.2 s 転倒を上回る）。分割は servoTs=5 ms/2 ms で rev1 同等動作を確認済みで、1 ms 化で持ち込まれた唯一の問題は上記量子化フリッカーであり、5 ms 計測窓で解消した。
 
+## 振動・マルチレートIMUシミュレーション
+
+rev1モデルでは、IMUを内部 833 Hz でサンプリングし、構造伝達・内蔵ローパス・ノイズ・量子化を経て 200 Hz でポーリングまたはFIFOデシメーションする経路を実行時に構成できます。振動源は環境クラス `E0`〜`E3` で整理し、床の歩行インパルス列、広帯域振動、構造共振、オムニローラー通過/PWM由来の自己励起振動、実測波形再生を同じパラメーター系で扱います。床加速度はIMU観測だけでなく球―床接触の plant excitation にも一致して入ります。
+
+- MATLAB: `result = ballbotBenchmark('vibrationE1')`、`'vibrationE2'`、`'vibrationE3'`。結果は `result.vibration` に推定傾斜誤差・転倒有無・移動受入を返します。
+- fastsim: `tools/fastsim/run.py` の `run_vibration_scenario('E1'|'E2'|'E3')` が同じ環境クラスを実行します。
+- 実測再生: `p.vibration.playback` に `time`・`accelBody`・`gyroBody`・`accelWorld`、またはCSV/MATファイルを指定すると、内蔵フィルターとデシメーションの前段へ波形が入ります。
+- 回帰: `tests/ballbotVibrationModelTest.m` と `tools/fastsim/test_vibration.py` が床波形・自己励起・再生・FIFO取得の成分レベル一致を確認します。
+
+現時点の数値は環境実測前の暫定モデル値です。ベースライン閉ループは振動なしHEADでも短時間ホールドで転倒する既知状態にあるため、E1/E2/E3の転倒時刻は改善前後の比較指標として記録します。
+
 ## モデル階層
 
 ```mermaid

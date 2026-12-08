@@ -737,20 +737,31 @@ p.controller.torqueDrive.yawDampingGain = 0.30;
 % the scale stays a tunable knob (not baked into the design).
 p.controller.torqueDrive.yawFeedbackScale = 2.0;
 
-% Mounted-IMU realism (LSM6DSO, on-board or shield-mounted at the
-% 200 Hz estimator rate).  ballbotImuFromJoint applies these when
-% enabled: datasheet noise densities (gyro 3.8 mdps/sqrt(Hz), accel
-% 75 ug/sqrt(Hz) at +-4 g, both high-performance mode) converted to
-% per-sample sigma by ND/sqrt(2*Ts), and 16-bit word quantization at
-% the selected full scales (+/-2000 dps, +/-4 g).  Bias vectors carry
-% the constant zero-rate offsets; the yaw bias test injection remains
-% on p.simulation.imuYawBias and adds on top.  vibration* injects a
-% sinusoidal specific-force disturbance for the vibration scenario
-% (C-12); amplitude 0 disables.  noiseSeed fixes the noise stream so
-% runs are reproducible (reset via clear functions, which the scratch
-% scripts already do).
+% Mounted-IMU realism (LSM6DSO, on-board or shield-mounted).  The
+% multi-rate model samples internally at ODR 833 Hz, applies the
+% vibration/structural path and configurable built-in low-pass filters,
+% and acquires at the estimator rate either as the latest output-register
+% value (polling, matching the current firmware) or as a FIFO-decimated
+% mean/coefficient output.  Datasheet noise densities (gyro
+% 3.8 mdps/sqrt(Hz), accel 75 ug/sqrt(Hz) at +-4 g, both high-performance
+% mode) are converted to per-internal-sample sigma by ND/sqrt(2*TsODR),
+% with 16-bit quantization at +/-2000 dps and +/-4 g.  Bias vectors carry
+% constant zero-rate offsets; the yaw bias test injection remains on
+% p.simulation.imuYawBias.  vibrationAmplitude/FrequencyHz/Axis retain
+% the legacy single-tone injection inside the new path.  noiseSeed fixes
+% the noise stream so runs are reproducible (reset via clear functions).
 p.imu.enabled = true;
 p.imu.noiseSeed = 20261015;
+p.imu.odrHz = 833;
+p.imu.multiRateEnabled = true;
+p.imu.acquisitionMode = 'polling';        % 'polling' | 'fifoDecimate'
+p.imu.fifoDecimationTaps = 0;             % 0 = all new FIFO samples
+p.imu.decimationCoefficients = [];        % optional oldest->newest FIR
+p.imu.accelLowPassEnabled = false;
+p.imu.gyroLowPassEnabled = false;
+p.imu.accelLowPassCutoffHz = 100;
+p.imu.gyroLowPassCutoffHz = 100;
+p.imu.lowPassOrder = 1;
 p.imu.gyroNoiseDensity = 3.8e-3*pi/180;          % rad/s/sqrt(Hz)
 p.imu.accelNoiseDensity = 75e-6*p.gravity;       % m/s^2/sqrt(Hz)
 p.imu.gyroQuantum = 4000*(pi/180)/65536;         % +/-2000 dps, 16 bit
@@ -758,8 +769,13 @@ p.imu.accelQuantum = 8*p.gravity/65536;          % +/-4 g, 16 bit
 p.imu.gyroBias = [0; 0; 0];
 p.imu.accelBias = [0; 0; 0];
 p.imu.vibrationAmplitude = 0;                    % m/s^2
-p.imu.vibrationFrequencyHz = 37;                 % < Nyquist of 200 Hz
+p.imu.vibrationFrequencyHz = 37;                 % legacy single tone
 p.imu.vibrationAxis = [1; 0; 0];
+
+% Environment-class vibration sources (floor, structural, self-excited,
+% broadband, measured playback).  E0 is the quiet-floor default; the
+% benchmark vibration scenarios install E1/E2/E3 presets.
+p.vibration = ballbotVibrationParameters('E0');
 % Gearmotor output-shaft friction (FIT0521, gear ratio 34.02): the
 % datasheet's no-load current (0.13 A) is the total loss current, of
 % which roughly half is speed-independent gear stiction.  The DC Motor

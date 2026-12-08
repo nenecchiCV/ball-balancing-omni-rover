@@ -114,6 +114,85 @@ for i = 1:5
 end
 end
 
+% Floor-vibration plant input: append simulation time to the rolling-load
+% MATLAB Fcn input.  The block remains the single external force/torque
+% insertion point on the ball; ballbotRollingResistance treats the eighth
+% mux element as time and adds the support-acceleration force at the
+% bottom contact.  Idempotent on models that already carry the runtime
+% rolling-load blocks.
+rollingMux = find_system(ballSys, 'SearchDepth', 1, ...
+    'Name', 'BallRollResMux');
+if ~isempty(rollingMux)
+    rollingMux = rollingMux{1};
+    clockBlock = find_system(ballSys, 'SearchDepth', 1, ...
+        'Name', 'BallVibrationClock');
+    if isempty(clockBlock)
+        clockBlock = add_block('simulink/Sources/Clock', ...
+            [ballSys '/BallVibrationClock']);
+    else
+        clockBlock = clockBlock{1};
+    end
+    if str2double(get_param(rollingMux, 'Inputs')) < 6
+        set_param(rollingMux, 'Inputs', '6');
+    end
+    muxPh = get_param(rollingMux, 'PortHandles');
+    clockPh = get_param(clockBlock, 'PortHandles');
+    connectIfUnconnected(ballSys, clockPh.Outport(1), muxPh.Inport(6));
+    set_param(clockBlock, 'Position', [140 290 170 310]);
+end
+
+% Self-excited IMU vibration input: augment the IdealIMU input vector
+% with the three wheel angular displacements.  MultibodyPlant already
+% gathers the scalar revolute angles into WheelDisplacementMux (the same
+% signal the encoder path and the wheelDisplacement log consume), so the
+% mux output is tapped directly -- the per-assembly raw ports carry
+% [3x3] rotation matrices, not angles, and their ordering differs
+% between assembly copies.  The IMU model differences the angles for
+% wheel rate and uses the angle itself for the roller-pass phase.  The
+% original RoverImuMux layout stays first, so ballbotImuFromJoint
+% remains backward compatible with models/tests that provide only the
+% ten joint channels.  Runtime rewiring only; the .slx is not saved.
+imuBlock = find_system(model, 'LookUnderMasks', 'all', ...
+    'FollowLinks', 'on', 'Name', 'IdealIMU');
+roverImuMux = find_system(model, 'LookUnderMasks', 'all', ...
+    'FollowLinks', 'on', 'Name', 'RoverImuMux');
+wheelDispMux = find_system(model, 'LookUnderMasks', 'all', ...
+    'FollowLinks', 'on', 'Name', 'WheelDisplacementMux');
+if ~isempty(imuBlock) && ~isempty(roverImuMux) && ~isempty(wheelDispMux)
+    imuBlock = imuBlock{1};
+    roverImuMux = roverImuMux{1};
+    wheelDispMux = wheelDispMux{1};
+    plantSys = get_param(imuBlock, 'Parent');
+    sensorMux = find_system(plantSys, 'SearchDepth', 1, ...
+        'Name', 'ImuSensorInputMux');
+    if isempty(sensorMux)
+        sensorMux = add_block('simulink/Signal Routing/Mux', ...
+            [plantSys '/ImuSensorInputMux'], 'Inputs', '2');
+    else
+        sensorMux = sensorMux{1};
+    end
+    set_param(sensorMux, 'Inputs', '2');
+
+    imuPh = get_param(imuBlock, 'PortHandles');
+    roverPh = get_param(roverImuMux, 'PortHandles');
+    inputLine = get_param(imuPh.Inport(1), 'Line');
+    if ishandle(inputLine)
+        sourcePort = get_param(inputLine, 'SrcPortHandle');
+        if sourcePort == roverPh.Outport(1)
+            delete_line(inputLine);
+        end
+    end
+    sensorPh = get_param(sensorMux, 'PortHandles');
+    wheelPh = get_param(wheelDispMux, 'PortHandles');
+    connectIfUnconnected(plantSys, roverPh.Outport(1), ...
+        sensorPh.Inport(1));
+    connectIfUnconnected(plantSys, wheelPh.Outport(1), ...
+        sensorPh.Inport(2));
+    connectIfUnconnected(plantSys, sensorPh.Outport(1), ...
+        imuPh.Inport(1));
+    set_param(sensorMux, 'Position', [545 2045 550 2085]);
+end
+
 % Gearmotor output-shaft stiction: an Ideal Torque Source across the
 % DriveMotor's rotor/case nets (which land on the RMI rod/case ports)
 % applies a smooth Coulomb law of the sensed shaft velocity, giving the
@@ -311,4 +390,12 @@ else
     set_param(groundFrame, 'RotationMethod', 'None');
 end
 
+end
+
+function connectIfUnconnected(system, sourcePort, destinationPort)
+%CONNECTIFUNCONNECTED Add a signal line only when the destination is free.
+existingLine = get_param(destinationPort, 'Line');
+if ~ishandle(existingLine)
+    add_line(system, sourcePort, destinationPort, 'autorouting', 'on');
+end
 end

@@ -36,6 +36,12 @@ function result = ballbotBenchmark(scenario, tag, ov, sampleTime, modelName)
 %                                       -> all-direction max-speed envelope
 %     yawMax - +-0.35 rad/s yaw pulses (1 s each), 10 s
 %                                       -> max-rate rotation envelope
+%     vibrationE1/E2/E3 - environment-class vibration holds/moves:
+%       E1 continuous walking on wood, zero command, 10 s
+%       E2 close walking/impacts on wood, zero command, 10 s
+%       E3 E1 floor + maximum-speed self vibration, 0.35 m/s, 15 s
+%       Each returns tilt estimation error, fall state, and movement
+%       acceptance in result.vibration.
 %
 %   All runs share the realistic plant (IMU noise + shaft friction from
 %   ballbotRev1Parameters/ballbotRev1PlantAugment).
@@ -193,6 +199,31 @@ switch scenario
             3.5, 0, 0, -0.35;
             4.5, 0, 0,  0];
         stopTime = 10;
+    case {'vibrationE1', 'E1', 'vibrationE2', 'E2', ...
+            'vibrationE3', 'E3'}
+        % Environment classes (see ballbotVibrationParameters): E1 is
+        % continuous walking 1-3 m away on a wooden floor, E2 is close
+        % walking/running and household impacts, and E3 is maximum-speed
+        % self-excitation over the E1 floor.  E1/E2 are stationary hold
+        % tests; E3 adds a 0.35 m/s move so the roller-pass and PWM
+        % components are wheel-speed linked.
+        if endsWith(scenario, '1')
+            vibrationEnvironment = 'E1';
+        elseif endsWith(scenario, '2')
+            vibrationEnvironment = 'E2';
+        else
+            vibrationEnvironment = 'E3';
+        end
+        p.vibration = ballbotVibrationParameters(vibrationEnvironment);
+        p.command.cyclesEnabled = false;
+        p.command.velocityWorld = [0; 0];
+        p.command.yawRate = 0;
+        stopTime = 10;
+        if strcmp(vibrationEnvironment, 'E3')
+            p.command.velocityWorld = [0.35; 0];
+            p.command.accelerationLimit = 0.06;
+            stopTime = 15;
+        end
     otherwise
         error('ballbotBenchmark:unknownScenario', ...
             'unknown scenario %s', scenario);
@@ -329,6 +360,30 @@ s.G07_rmsEstVelErr = sqrt(mean((estSpeed - trueVelOnEst).^2, ...
 s.G08_maxDuty = max(abs(wd.Data(:)));
 s.G08_maxWheelRate = max(abs(wheelRateTrue(:)));
 s.G08_dutySaturated = any(abs(wd.Data(:)) >= 0.999);
+
+% Vibration-environment acceptance metrics (E1/E2/E3 scenarios): tilt
+% estimation error statistics, fall detection, and movement acceptance.
+% Populated for every scenario so a regression table can compare rows
+% directly; the values are only acceptance criteria for vibration runs.
+vibRes = struct();
+vibErrDeg = rad2deg(abs(estTiltOnTruth - tilt));
+vibRes.tiltEstErrRmsDeg = sqrt(mean(vibErrDeg.^2, 'omitnan'));
+vibRes.tiltEstErrMaxDeg = max(vibErrDeg);
+vibRes.fall = ~isnan(s.tipTime);
+vibRes.fallTime = s.tipTime;
+vibRes.moveAccepted = NaN;
+if ~isnan(s.G02_settleErr)
+    vibRes.moveAccepted = abs(s.G02_settleErr) <= 0.01 && ...
+        ~vibRes.fall;
+end
+if isfield(p, 'vibration') && isfield(p.vibration, 'environment')
+    vibRes.environment = p.vibration.environment;
+else
+    vibRes.environment = 'E0';
+end
+result.vibration = vibRes;
+s.VIB_tiltEstErrRmsDeg = vibRes.tiltEstErrRmsDeg;
+s.VIB_tiltEstErrMaxDeg = vibRes.tiltEstErrMaxDeg;
 
 % G-09..G-11: yaw gyro bias learning (bias scenario only)
 s.G09_biasErrEnd = NaN;

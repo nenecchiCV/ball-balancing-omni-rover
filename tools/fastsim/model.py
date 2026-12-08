@@ -64,11 +64,14 @@ def wheel_kinematic_rate(x):
     return out
 
 
-def plant_deriv(x, tau_motor):
+def plant_deriv(x, tau_motor, floor_accel=None, floor_accel_scale=1.0):
     vr, tilt, dtilt = x[IVR], x[ITILT], x[IDTILT]
     r, vb, obz = x[IR], x[IVB], x[IOBZ]
     w = x[IW]
     relPos = x[IPR] - x[IPB]
+    floor_accel_xy = np.zeros(2)
+    if floor_accel is not None:
+        floor_accel_xy = floor_accel_scale*np.asarray(floor_accel)[0:2]
 
     wkin = wheel_kinematic_rate(x)
     # Tangential drive force on the ball (fitted), reaction on the rover.
@@ -111,13 +114,14 @@ def plant_deriv(x, tau_motor):
     esc_n = np.linalg.norm(Fesc)
     if esc_n > esc_max:
         Fesc = Fesc * (esc_max / esc_n)
-    ab = (Ft - Fesc + Frr) / Mb_eff
+    ab = (Ft - Fesc + Frr) / Mb_eff + floor_accel_xy
     ar = (-Ft + Fesc) / P.rover_mass
 
     # Pendulum support acceleration: the torque->tilt response is already
     # inside the measured-B rows, so only the NON-drive share of ball
-    # acceleration (centering spring + rolling drag) couples here.
-    ab_support = (-Fesc + Frr) / Mb_eff
+    # acceleration (centering spring + rolling drag + floor motion)
+    # couples here.
+    ab_support = (-Fesc + Frr) / Mb_eff + floor_accel_xy
     dtilt2 = (P.gravity_gain * tilt - P.accel_gain * ab_support
               + B_TILT @ tau_motor)
     dr = B_YAW @ tau_motor
