@@ -47,13 +47,14 @@ TIM6 の 1 kHz 更新割込を基準に、単一の制御スレッド上で 3 �
 
 - 制御スレッド（本アプリの `run()`）が上記 3 タスクを逐次実行する。
 - **リンクスレッド**（`robot_application` が生成する別 Zephyr スレッド）が USART1 の受信フレーム処理とイベント送出を担当する。制御スレッドの実時間性を阻害しないよう、受信デコード・応答生成・TX 送出はすべてリンクスレッド側で行う。
+- **IMU FIFO スレッド**（`lsm6dso` が生成、priority 6）が I2C FIFO 排出とデコードを行い、制御スレッドは内部リングの短いコピーのみ行う。**キャプチャダンプスレッド**（`robot_application`、priority 8）が完了後の UART 送出を担当する。
 - Zephyr の shell スレッドからは `snapshot()` 経由でのみ状態を参照する。`snapshot()` は `irq_lock()` で短いクリティカル区間を取り、構造体ごと整合コピーを返す。
 - リンクスレッド ↔ 制御スレッド間の共有データ（速度指令スロット・ロボット状態メールボックス・購読状態・位置目標スロット・動作状態）は、小さい構造体の `irq_lock()` 整合コピーで受け渡す。イベント送出は `k_msgq`（イベントキュー）で受け渡し、ドロップ発生時は計数のみ行う。
 - `telem_enabled_` のような 1 ワードフラグは `volatile` で共有する（Cortex-M 上でロード/ストアはアトミック）。
 
 ## 通信
 
-- **センサ**: LSM6DSO は Zephyr sensor ドライバ（`st,lsm6dso`）経由で I2C1 から読取る。読取は外側タスクの先頭で行い、推定・制御は同一サンプルを共有する。軸写像は `device/lsm6dso` が `mat33` で適用する。
+- **センサ**: LSM6DSOX は Zephyr sensor ドライバで ODR/レンジを初期化し、FIFO は `device/lsm6dso` が直接 I2C レジスタアクセスで 2 ms 周期排出する。I2C1 は 1 MHz（Fast-mode Plus）とし、外側タスクは FIFO 復号済み全サンプルを内部リングから受け取り、最新値を推定・制御で共有する。軸写像は `device/lsm6dso` が `mat33` で適用する。
 - **車輪**: エンコーダは devicetree の `st,stm32-qdec` ノードが TIM エンコーダモードを初期化する。`encoder_counter` は `LL_TIM` 経由で `CNT` を読み、2^n CPR 設定による自由周回の 16 ビット差分を取得する。MxA/MxB の CW/CCW-PWM は内側タスクで Zephyr PWM ドライバ経由で更新する。
 - **ホスト**: USART2（115200 8N1）を Zephyr console/shell バックエンドとして使用する。`bb status` で状態照会、`bb telem on|off` で CSV テレメトリの送出を切替える。テレメトリ本体は `printk` 経由で送出する。
 - **リンク**: USART1（115200 8N1、PC4=TX / PC5=RX）は `uart_wireless_converter_esp32` 経由の BLE 透過リンクで、`app_ws/robot_controller_tauri` とロボットリンクプロトコル（`app_ws/robot_controller_tauri/spec/basic_design/robot_link_protocol.md` が正本）を交換する。フレーム符号化は `common/link_protocol` に、USART1 ドライバは `peripheral/link_uart` に、セッション管理は `feature/link_session` に、動作状態（待機/動作中/終端）の管理は `feature/operation_manager` に集約する。受信は割込駆動リングバッファ + リンクスレッド処理、送信は割込駆動 TX リングで制御スレッドをブロックしない。購読イベントは `link_session` がバッファへ集約し `link.event_batch_ms`（既定 100 ms）周期でまとめて送出し、単発応答は即時送出する（FR-14）。
@@ -61,7 +62,7 @@ TIM6 の 1 kHz 更新割込を基準に、単一の制御スレッド上で 3 �
 ## メモリ管理
 
 - 全バッファ・行列は静的/スタック確保。ヒープは使わない（`CONFIG_HEAP_MEM_POOL_SIZE=0` でカーネルヒープも無効化）。
-- 制御・推定の内部状態は各クラスのメンバ（合計で数 KB）に集約する。
+- 制御・推定の内部状態は各クラスのメンバ（合計で数 KB）に集約する。FR-20 のキャプチャは IMU 生値・flags・固定小数点コンテキストで約 58 KB を静的確保し、ヒープは使わない。
 - `etl::array` 等の固定容量コンテナのみ使用する。可変長コンテナは使わない。
 
 ## 言語規約（制限付き C++）

@@ -25,7 +25,7 @@
 | M1B（逆転PWM） | TIM15 CH1 | PB14 | モルフォ CN10-28 | MDD3A-B M1B。M1A=CN10-27 と隣接 |
 | M2A（正転PWM） | TIM4 CH1 | PB6 | D10 | MDD3A-B M2A |
 | M2B（逆転PWM） | TIM8 CH2 | PC7 | D9 | MDD3A-B M2B。M2A=D10 と隣接 |
-| I2C1 SCL/SDA | I2C1 | PB8 / PB9 | D15 / D14 | IMU 接続。アドレス 0x6B/0x6A を起動時に走査 |
+| I2C1 SCL/SDA | I2C1 | PB8 / PB9 | D15 / D14 | IMU 接続。Fast-mode Plus 1 MHz。アドレス 0x6B/0x6A を起動時に走査 |
 | 非常停止（外部） | GPIO 入力（プルアップ、EXTI） | PC0 | A5 | 低レベル = 停止要求 |
 | 非常停止（基板ボタン） | GPIO 入力（EXTI） | PC13 | B1 | ユーザボタン、押下 = 停止要求 |
 | 状態表示 LED | GPIO 出力 | PA5 | D13 | Nucleo 緑 LED |
@@ -48,6 +48,7 @@
 - I2C アドレス: 0x6B（SDO プルアップ）/ 0x6A（SDO 接地）。WHO_AM_I = 0x6C で照合して確定する。
 - 加速度: ±4 g、ODR 833 Hz、感度 0.122 mg/LSB（1.19625e-3 m/s²/LSB）
 - ジャイロ: ±2000 dps、ODR 833 Hz、感度 70 mdps/LSB（1.22173e-3 rad/s/LSB）
+- FIFO: accel/gyro 同一 833 Hz batch、timestamp 各 slot、continuous mode。I2C1 は Fast-mode Plus 1 MHz とし、実機で波形とエラー率を確認する
 - 出力は比力（specific force）。静止時は +1 g が鉛直上向きに観測される。
 - 機体座標系: +X は P0 モータ方向、+Z は鉛直上向き（右ねじ系）。
   IMU 実装向きから機体軸への変換は `lsm6dso::config` の設定定数とする。

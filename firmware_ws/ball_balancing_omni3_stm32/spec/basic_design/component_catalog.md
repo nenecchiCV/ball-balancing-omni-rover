@@ -12,6 +12,7 @@
 | imu_sample | `imu_sample` 構造体 | IMU 1 サンプルのデータ構造（比力・ジャイロ・有効フラグ）。device 非依存で feature が直接参照する |
 | link_protocol | `link_protocol` 名前空間 + `frame_decoder` | ロボットリンクプロトコルのフレーム符号化/復号・CRC16・メッセージ型（純粋ロジック、ホストテスト対象） |
 | param_store | `param_store` | `param_set` の動作値保持・既定値初期化・key 単位 get/set・保存 blob 符号化/復号（純粋ロジック、ホストテスト対象、FR-15, FR-17） |
+| lsm6dso_fifo | `lsm6dso_fifo::decoder` | LSM6DSO FIFO tag/byte order/pairing/timestamp 欠落検出（純粋ロジック、ホストテスト対象、FR-19） |
 
 ## peripheral（ペリフェラル制御）
 
@@ -30,7 +31,7 @@
 
 | コンポーネント | クラス | 形態 | 責務 |
 |---|---|---|---|
-| lsm6dso | `lsm6dso` | static | Zephyr sensor ドライバ経由の IMU 読取 + 機体軸への `mat33` 写像 |
+| lsm6dso | `lsm6dso` | static | IMU 初期化・FIFO 直接排出スレッド・全サンプルリング・最新値の機体軸写像（FR-19） |
 | mdd3a_motor | `mdd3a_motor` | インスタンス | 1 チャネルの CW/CCW 2入力（両 PWM）駆動、デューティ→符号付き出力 |
 | wheel_encoder | `wheel_encoder` | インスタンス | カウント差分→変位 [rad]・輪速算出用のサンプル |
 | estop_input | `estop_input` | static | 外部 E-Stop + 基板ボタンの停止要求検出・EXTI 有効化 |
@@ -50,6 +51,7 @@
 | position_controller | `position_controller` | static | 位置外ループ（目標位置→ワールド速度指令生成、FR-10） |
 | operation_manager | `operation_manager` | static | 動作状態（待機/動作中/終端/調整中）の遷移管理・開始受理判定・制御器リセット指示・キャリブレーション状態（FR-12, FR-13, FR-17） |
 | tune_deadzone | `tune_deadzone` | static | モータ不感帯の三角掃引同定セッション（調整中状態で 1 kHz 駆動、FR-17） |
+| imu_capture | `imu_capture` | static | 833 Hz IMU 生値・200 Hz 制御コンテキストの 4 s 静的リングバッファ（FR-20、ホストテスト対象） |
 
 ## manager（機能管理）
 

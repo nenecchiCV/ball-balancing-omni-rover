@@ -1,33 +1,219 @@
 #include "device/lsm6dso/lsm6dso.hpp"
 
+#include <math.h>
+#include <zephyr/irq.h>
+#include <zephyr/kernel.h>
+
 namespace bb {
+
+namespace {
+
+// LSM6DSO/LSM6DSOX レジスタ（stmemsc lsm6dso_reg.h の必要部）。
+constexpr uint8_t REG_WHO_AM_I = 0x0F;
+constexpr uint8_t REG_CTRL3_C = 0x12;
+constexpr uint8_t REG_CTRL10_C = 0x19;
+constexpr uint8_t REG_FIFO_CTRL3 = 0x09;
+constexpr uint8_t REG_FIFO_CTRL4 = 0x0A;
+constexpr uint8_t REG_FIFO_STATUS1 = 0x3A;
+constexpr uint8_t REG_TIMESTAMP2 = 0x42;
+constexpr uint8_t REG_FIFO_DATA_OUT_TAG = 0x78;
+
+constexpr uint8_t WHO_AM_I_VALUE = 0x6C;
+constexpr uint8_t CTRL3_IF_INC = 0x04;
+constexpr uint8_t CTRL3_BDU = 0x40;
+constexpr uint8_t CTRL10_TIMESTAMP_EN = 0x20;
+constexpr uint8_t TIMESTAMP_RESET_VALUE = 0xAA;
+constexpr uint8_t FIFO_CTRL3_BDR_833_BOTH = 0x77;
+constexpr uint8_t FIFO_CTRL4_TS_DEC1 = 0x40;
+constexpr uint8_t FIFO_CTRL4_STREAM_MODE = 0x06;
+constexpr uint8_t FIFO_STATUS2_OVR_LATCHED = 0x08;
+constexpr uint16_t FIFO_MAX_WORDS = 512;
+constexpr uint16_t BURST_WORDS = 20;
+constexpr uint16_t WORD_SIZE = 7;
+constexpr float ACCEL_SCALE_MPS2_PER_LSB = 0.000122F * 9.80665F;
+constexpr float GYRO_SCALE_RADPS_PER_LSB =
+    0.070F * (3.14159265358979F / 180.0F);
+
+// NOLINTBEGIN: Zephyr の K_SEM_DEFINE / K_THREAD_DEFINE マクロ内部の
+// グローバル変数・初期化子に由来する警告
+K_SEM_DEFINE(fifo_start_sem, 0, 1);
+// NOLINTEND
+
+void fifo_thread_entry_cb(void* a, void* b, void* c) {
+  ARG_UNUSED(a);
+  ARG_UNUSED(b);
+  ARG_UNUSED(c);
+  (void)k_sem_take(&fifo_start_sem, K_FOREVER);
+  for (;;) {
+    lsm6dso::service_fifo();
+    (void)k_msleep(2);
+  }
+}
+
+// NOLINTNEXTLINE: スレッドオブジェクト・スタックの静的生成。
+K_THREAD_DEFINE(imu_fifo_thread, 1536, fifo_thread_entry_cb, NULL, NULL, NULL,
+                K_PRIO_PREEMPT(6), 0, 0);
+
+}  // namespace
+
+bool lsm6dso::write_reg(uint8_t reg, uint8_t value) {
+  const uint8_t buf[2] = {reg, value};
+  return i2c_write_dt(&i2c_, buf, sizeof(buf)) == 0;
+}
+
+bool lsm6dso::read_regs(uint8_t reg, uint8_t* data, uint16_t len) {
+  return i2c_burst_read_dt(&i2c_, reg, data, len) == 0;
+}
+
+bool lsm6dso::modify_reg(uint8_t reg, uint8_t set_mask, uint8_t clear_mask) {
+  uint8_t v = 0;
+  if (!read_regs(reg, &v, 1)) return false;
+  v = static_cast<uint8_t>((v & ~clear_mask) | set_mask);
+  return write_reg(reg, v);
+}
+
+bool lsm6dso::configure_fifo() {
+  uint8_t who = 0;
+  if (!read_regs(REG_WHO_AM_I, &who, 1) || who != WHO_AM_I_VALUE) return false;
+  if (!modify_reg(REG_CTRL3_C, CTRL3_IF_INC | CTRL3_BDU, 0)) return false;
+  // timestamp counter reset は TIMESTAMP2 への AAh 書込み。
+  if (!write_reg(REG_TIMESTAMP2, TIMESTAMP_RESET_VALUE)) return false;
+  if (!modify_reg(REG_CTRL10_C, CTRL10_TIMESTAMP_EN, 0)) return false;
+  // accel/gyro とも 833 Hz batch。continuous mode 投入前に bypass で FIFO を
+  // クリアし、timestamp は各 slot（decimation=1）へ記録する。
+  if (!write_reg(REG_FIFO_CTRL3, FIFO_CTRL3_BDR_833_BOTH)) return false;
+  if (!write_reg(REG_FIFO_CTRL4, FIFO_CTRL4_TS_DEC1)) return false;
+  k_msleep(1);
+  if (!write_reg(REG_FIFO_CTRL4, FIFO_CTRL4_TS_DEC1 | FIFO_CTRL4_STREAM_MODE)) {
+    return false;
+  }
+  return true;
+}
 
 bool lsm6dso::init(const config& cfg) {
   dev_ = cfg.dev;
+  i2c_ = cfg.i2c;
   accel_axis_map_ = cfg.accel_axis_map;
   gyro_axis_map_ = cfg.gyro_axis_map;
-  return device_is_ready(dev_);
+  latest_valid_ = false;
+  queue_drop_pending_ = false;
+  i2c_error_count_ = 0;
+  queue_dropped_count_ = 0;
+  const unsigned int key = irq_lock();
+  queue_read_ = 0;
+  queue_write_ = 0;
+  irq_unlock(key);
+  decoder_.reset();
+  if (!device_is_ready(dev_) || !i2c_is_ready_dt(&i2c_)) return false;
+  const bool ok = configure_fifo();
+  if (!ok) ++i2c_error_count_;
+  return ok;
+}
+
+void lsm6dso::start() {
+  if (started_) return;
+  started_ = true;
+  k_sem_give(&fifo_start_sem);
+}
+
+void lsm6dso::push_fifo_sample(fifo_sample& s) {
+  if (queue_drop_pending_) {
+    s.flags |= lsm6dso_fifo::FLAG_QUEUE_DROP;
+    queue_drop_pending_ = false;
+  }
+  const unsigned int key = irq_lock();
+  const uint32_t used = queue_write_ - queue_read_;
+  if (used >= QUEUE_CAPACITY) {
+    ++queue_dropped_count_;
+    queue_drop_pending_ = true;
+    irq_unlock(key);
+    return;
+  }
+  queue_[queue_write_ % QUEUE_CAPACITY] = s;
+  ++queue_write_;
+  latest_ = s;
+  latest_valid_ = true;
+  irq_unlock(key);
+}
+
+void lsm6dso::service_fifo() {
+  uint8_t st[2] = {};
+  if (!read_regs(REG_FIFO_STATUS1, st, sizeof(st))) {
+    ++i2c_error_count_;
+    return;
+  }
+  const uint16_t diff = static_cast<uint16_t>(
+      st[0] | (static_cast<uint16_t>(st[1] & 0x03U) << 8U));
+  if ((st[1] & FIFO_STATUS2_OVR_LATCHED) != 0) decoder_.note_overflow();
+  uint16_t remaining = diff > FIFO_MAX_WORDS ? FIFO_MAX_WORDS : diff;
+  uint8_t raw[BURST_WORDS * WORD_SIZE] = {};
+  while (remaining > 0) {
+    const uint16_t words = remaining > BURST_WORDS ? BURST_WORDS : remaining;
+    const uint16_t len = static_cast<uint16_t>(words * WORD_SIZE);
+    if (!read_regs(REG_FIFO_DATA_OUT_TAG, raw, len)) {
+      ++i2c_error_count_;
+      return;
+    }
+    for (uint16_t i = 0; i < words; ++i) {
+      fifo_sample s{};
+      if (decoder_.push_word(&raw[i * WORD_SIZE], &s)) push_fifo_sample(s);
+    }
+    remaining = static_cast<uint16_t>(remaining - words);
+  }
+}
+
+lsm6dso::sample lsm6dso::convert_latest(const fifo_sample& s) {
+  sample out{};
+  const vec3 accel_sensor{
+      static_cast<float>(s.accel_lsb[0]) * ACCEL_SCALE_MPS2_PER_LSB,
+      static_cast<float>(s.accel_lsb[1]) * ACCEL_SCALE_MPS2_PER_LSB,
+      static_cast<float>(s.accel_lsb[2]) * ACCEL_SCALE_MPS2_PER_LSB};
+  const vec3 gyro_sensor{
+      static_cast<float>(s.gyro_lsb[0]) * GYRO_SCALE_RADPS_PER_LSB,
+      static_cast<float>(s.gyro_lsb[1]) * GYRO_SCALE_RADPS_PER_LSB,
+      static_cast<float>(s.gyro_lsb[2]) * GYRO_SCALE_RADPS_PER_LSB};
+  out.specific_force = mul(accel_axis_map_, accel_sensor);
+  out.gyro = mul(gyro_axis_map_, gyro_sensor);
+  out.valid = true;
+  return out;
 }
 
 lsm6dso::sample lsm6dso::read() {
-  sample s{};
-  struct sensor_value accel[3]{};
-  struct sensor_value gyro[3]{};
-  if (sensor_sample_fetch(dev_) != 0) return s;
-  if (sensor_channel_get(dev_, SENSOR_CHAN_ACCEL_XYZ, accel) != 0 ||
-      sensor_channel_get(dev_, SENSOR_CHAN_GYRO_XYZ, gyro) != 0) {
-    return s;
+  fifo_sample s{};
+  bool valid = false;
+  const unsigned int key = irq_lock();
+  s = latest_;
+  valid = latest_valid_;
+  irq_unlock(key);
+  if (!valid) return sample{};
+  return convert_latest(s);
+}
+
+uint16_t lsm6dso::read_fifo(const fifo_span& out) {
+  if (out.data == nullptr || out.capacity == 0) return 0;
+  uint16_t count = 0;
+  const unsigned int key = irq_lock();
+  while (count < out.capacity && queue_read_ != queue_write_) {
+    out.data[count] = queue_[queue_read_ % QUEUE_CAPACITY];
+    ++queue_read_;
+    ++count;
   }
-  const vec3 accel_raw = {
-      static_cast<float>(sensor_value_to_double(&accel[0])),
-      static_cast<float>(sensor_value_to_double(&accel[1])),
-      static_cast<float>(sensor_value_to_double(&accel[2]))};
-  const vec3 gyro_raw = {static_cast<float>(sensor_value_to_double(&gyro[0])),
-                         static_cast<float>(sensor_value_to_double(&gyro[1])),
-                         static_cast<float>(sensor_value_to_double(&gyro[2]))};
-  s.gyro = mul(gyro_axis_map_, gyro_raw);
-  s.specific_force = mul(accel_axis_map_, accel_raw);
-  s.valid = true;
+  irq_unlock(key);
+  return count;
+}
+
+lsm6dso::fifo_stats lsm6dso::get_fifo_stats() {
+  fifo_stats s{};
+  const lsm6dso_fifo::stats ds = decoder_.get_stats();
+  s.fifo_overflow = ds.fifo_overflow;
+  s.tag_error = ds.tag_error;
+  s.sequence_error = ds.sequence_error;
+  s.unexpected_tag = ds.unexpected_tag;
+  const unsigned int key = irq_lock();
+  s.i2c_error = i2c_error_count_;
+  s.queue_dropped = queue_dropped_count_;
+  irq_unlock(key);
+  s.fifo_dropped = ds.fifo_dropped + s.queue_dropped;
   return s;
 }
 

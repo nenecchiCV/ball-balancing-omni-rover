@@ -10,6 +10,7 @@
 #include <zephyr/sys/printk.h>
 
 #include "common/param_store/param_store.hpp"
+#include "feature/imu_capture/imu_capture.hpp"
 #include "feature/tune_deadzone/tune_deadzone.hpp"
 #include "peripheral/flash_store/flash_store.hpp"
 
@@ -39,6 +40,100 @@ void link_thread_entry(void* a, void* b, void* c) {
 // NOLINTNEXTLINE: 同上（スレッドオブジェクト・スタックの静的生成）。
 K_THREAD_DEFINE(link_thread, 2048, link_thread_entry, NULL, NULL, NULL,
                 K_PRIO_PREEMPT(7), 0, 0);
+
+// キャプチャ完了時の基準カウンタとダンプスレッド。shell スレッドを数十秒
+// 占有しないよう、UART 送出は専用の低優先度スレッドで行う。
+// NOLINTNEXTLINE: Zephyr のセマフォ静的生成に由来する警告。
+K_SEM_DEFINE(capture_dump_sem, 0, 1);
+
+lsm6dso::fifo_stats capture_fifo_start{};
+uint32_t capture_overrun_start = 0;
+volatile bool capture_dump_signaled = false;
+volatile bool capture_dump_active = false;
+
+void capture_dump_write(const char* line, int len) {
+  if (len > 0) debug_uart::write(line, static_cast<uint32_t>(len));
+}
+
+void dump_capture_lines() {
+  char line[224];
+  int n = snprintf(line, sizeof(line),
+                   "bbimu,begin,version=1,imu_odr_hz=833.333333,"
+                   "context_rate_hz=200\n");
+  capture_dump_write(line, n);
+  n = snprintf(line, sizeof(line), "bbimu,meta,accel_scale_mps2_per_lsb=%.9f\n",
+               static_cast<double>(0.000122F * 9.80665F));
+  capture_dump_write(line, n);
+  n = snprintf(line, sizeof(line), "bbimu,meta,gyro_scale_radps_per_lsb=%.9f\n",
+               static_cast<double>(0.070F * (3.14159265358979F / 180.0F)));
+  capture_dump_write(line, n);
+
+  const uint16_t imu_count = imu_capture::imu_count();
+  for (uint16_t i = 0; i < imu_count; ++i) {
+    int16_t v[6] = {};
+    imu_capture::imu_at(i, v);
+    const uint8_t flags = imu_capture::imu_flags_at(i);
+    n = snprintf(line, sizeof(line), "imu,%lu,%u,%d,%d,%d,%d,%d,%d,%u,-1\n",
+                 static_cast<unsigned long>(i) * 1200UL,
+                 static_cast<unsigned>(i), static_cast<int>(v[0]),
+                 static_cast<int>(v[1]), static_cast<int>(v[2]),
+                 static_cast<int>(v[3]), static_cast<int>(v[4]),
+                 static_cast<int>(v[5]), static_cast<unsigned>(flags));
+    capture_dump_write(line, n);
+  }
+
+  const uint16_t context_count = imu_capture::context_count();
+  for (uint16_t i = 0; i < context_count; ++i) {
+    const imu_capture::context_row r = imu_capture::context_at(i);
+    n = snprintf(line, sizeof(line),
+                 "ctx,%lu,%u,%.4f,%.4f,%.4f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f\n",
+                 static_cast<unsigned long>(i) * 5000UL,
+                 static_cast<unsigned>(i),
+                 static_cast<double>(r.wheel_rate_cradps[0]) / 100.0,
+                 static_cast<double>(r.wheel_rate_cradps[1]) / 100.0,
+                 static_cast<double>(r.wheel_rate_cradps[2]) / 100.0,
+                 static_cast<double>(r.motor_cmd_e4[0]) / 10000.0,
+                 static_cast<double>(r.motor_cmd_e4[1]) / 10000.0,
+                 static_cast<double>(r.motor_cmd_e4[2]) / 10000.0,
+                 static_cast<double>(r.euler_mrad[0]) / 1000.0,
+                 static_cast<double>(r.euler_mrad[1]) / 1000.0,
+                 static_cast<double>(r.euler_mrad[2]) / 1000.0);
+    capture_dump_write(line, n);
+  }
+
+  const lsm6dso::fifo_stats fs_end = lsm6dso::get_fifo_stats();
+  const uint32_t overrun_end = task_scheduler::overrun_count();
+  n = snprintf(line, sizeof(line),
+               "bbimu,end,samples=%u,fifo_overflow=%lu,fifo_dropped=%lu,"
+               "control_overrun=%lu,i2c_error=%lu\n",
+               static_cast<unsigned>(imu_count),
+               static_cast<unsigned long>(fs_end.fifo_overflow -
+                                          capture_fifo_start.fifo_overflow),
+               static_cast<unsigned long>(fs_end.fifo_dropped -
+                                          capture_fifo_start.fifo_dropped),
+               static_cast<unsigned long>(overrun_end - capture_overrun_start),
+               static_cast<unsigned long>(fs_end.i2c_error -
+                                          capture_fifo_start.i2c_error));
+  capture_dump_write(line, n);
+  imu_capture::finish_dump();
+}
+
+void capture_dump_thread_cb(void* a, void* b, void* c) {
+  ARG_UNUSED(a);
+  ARG_UNUSED(b);
+  ARG_UNUSED(c);
+  for (;;) {
+    (void)k_sem_take(&capture_dump_sem, K_FOREVER);
+    capture_dump_active = true;
+    dump_capture_lines();
+    capture_dump_active = false;
+    capture_dump_signaled = false;
+  }
+}
+
+// NOLINTNEXTLINE: 同上（スレッドオブジェクト・スタックの静的生成）。
+K_THREAD_DEFINE(capture_dump_thread, 2048, capture_dump_thread_cb, NULL, NULL,
+                NULL, K_PRIO_PREEMPT(8), 0, 0);
 
 int status_cmd_cb(const struct shell* sh, size_t argc, char** argv) {
   ARG_UNUSED(argc);
@@ -117,8 +212,8 @@ int start_cmd_cb(const struct shell* sh, size_t argc, char** argv) {
   const telemetry_snapshot s = robot_application::snapshot();
   const bool qualified = s.est.updated_qualification_time >=
                          get_params().estimator.bias_qualification_time;
-  const float tilt = sqrtf(s.est.euler[0] * s.est.euler[0] +
-                           s.est.euler[1] * s.est.euler[1]);
+  const float tilt =
+      sqrtf(s.est.euler[0] * s.est.euler[0] + s.est.euler[1] * s.est.euler[1]);
   const operation_manager::start_cond c{s.imu_ok, estop_input::requested(),
                                         qualified, tilt};
   const uint8_t r = operation_manager::request_start(c);
@@ -189,8 +284,8 @@ int save_cmd_cb(const struct shell* sh, size_t argc, char** argv) {
   static uint8_t blob[param_store::BLOB_SIZE];
   const uint32_t save_seq = param_store::next_save_seq();
   param_store::build_blob(save_seq, blob);
-  const bool ok = flash_store::write_slot(
-      save_seq % flash_store::SLOT_COUNT, blob, param_store::BLOB_SIZE);
+  const bool ok = flash_store::write_slot(save_seq % flash_store::SLOT_COUNT,
+                                          blob, param_store::BLOB_SIZE);
   shell_print(sh, "save %s (seq=%lu)", ok ? "ok" : "failed",
               static_cast<unsigned long>(save_seq));
   return ok ? 0 : -EIO;
@@ -214,6 +309,36 @@ int tune_cmd_cb(const struct shell* sh, size_t argc, char** argv) {
   return 0;
 }
 
+int imucap_cmd_cb(const struct shell* sh, size_t argc, char** argv) {
+  if (argc < 2 || strcmp(argv[1], "status") == 0) {
+    const imu_capture::stats s = imu_capture::get_stats();
+    shell_print(sh, "imucap state=%u imu=%lu ctx=%lu dropped=%lu",
+                static_cast<unsigned>(imu_capture::get_state()),
+                static_cast<unsigned long>(s.imu_written),
+                static_cast<unsigned long>(s.context_written),
+                static_cast<unsigned long>(s.capture_dropped));
+    return 0;
+  }
+  if (strcmp(argv[1], "start") == 0) {
+    capture_fifo_start = lsm6dso::get_fifo_stats();
+    capture_overrun_start = task_scheduler::overrun_count();
+    if (!imu_capture::start()) {
+      shell_error(sh, "imucap already capturing");
+      return -EBUSY;
+    }
+    capture_dump_signaled = false;
+    shell_print(sh, "imucap state=capturing");
+    return 0;
+  }
+  if (strcmp(argv[1], "stop") == 0) {
+    imu_capture::stop();
+    shell_print(sh, "imucap state=idle");
+    return 0;
+  }
+  shell_error(sh, "usage: bb imucap [start|stop|status]");
+  return -EINVAL;
+}
+
 // NOLINTBEGIN: Zephyr の SHELL_* マクロ内部の初期化子・分岐に由来する警告
 SHELL_STATIC_SUBCMD_SET_CREATE(
     SUB_BB, SHELL_CMD(status, NULL, "show controller status", status_cmd_cb),
@@ -230,6 +355,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
               save_cmd_cb),
     SHELL_CMD(tune, NULL, "tune [dir] [max_duty] [ramp_s] deadzone sweep",
               tune_cmd_cb),
+    SHELL_CMD(imucap, NULL, "imucap [start|stop|status] IMU vibration capture",
+              imucap_cmd_cb),
     SHELL_SUBCMD_SET_END);
 SHELL_CMD_REGISTER(bb, &SUB_BB, "ball balancing robot commands", NULL);
 // NOLINTEND
@@ -278,8 +405,10 @@ bool robot_application::init(const config& cfg) {
       {reinterpret_cast<TIM_TypeDef*>(DT_REG_ADDR(DT_NODELABEL(timers3)))});
 
   // device
-  imu_ok_ = lsm6dso::init(
-      {DEVICE_DT_GET(DT_ALIAS(imu0)), imu_accel_axis_map_, imu_gyro_axis_map_});
+  imu_ok_ = lsm6dso::init({DEVICE_DT_GET(DT_ALIAS(imu0)),
+                           I2C_DT_SPEC_GET(DT_ALIAS(imu0)), imu_accel_axis_map_,
+                           imu_gyro_axis_map_});
+  if (imu_ok_) lsm6dso::start();
   motors_[0].init({&pwm_a_[0], &pwm_b_[0]});
   motors_[1].init({&pwm_a_[1], &pwm_b_[1]});
   motors_[2].init({&pwm_a_[2], &pwm_b_[2]});
@@ -309,6 +438,7 @@ bool robot_application::init(const config& cfg) {
   position_controller::init({p_});
   operation_manager::init({p_});
   tune_deadzone::init({p_});
+  imu_capture::init();
   link_session::init({p_});
   k_sem_give(&link_init_sem);
 
@@ -346,7 +476,20 @@ void robot_application::outer_task_cb() {
   }
   prev_operating_ = operating;
 
-  const lsm6dso::sample imu_sample = lsm6dso::read();
+  // FR-19: FIFO 復号済みの全サンプルを消費する。I2C 排出は低優先度
+  // スレッド済みのため、ここでは内部リングからの短いコピーのみ行う。
+  lsm6dso::fifo_sample fifo_samples[16] = {};
+  const uint16_t fifo_count =
+      lsm6dso::read_fifo({fifo_samples, static_cast<uint16_t>(16)});
+  lsm6dso::sample imu_sample{};
+  if (fifo_count > 0) {
+    for (uint16_t i = 0; i < fifo_count; ++i) {
+      imu_capture::push_imu(fifo_samples[i]);
+    }
+    imu_sample = lsm6dso::convert_latest(fifo_samples[fifo_count - 1]);
+  } else {
+    imu_sample = lsm6dso::read();
+  }
   wheel_rate_ = wheel_speed_meter::update();
   est_out_ = state_estimator::step(imu_sample, wheel_rate_, dt);
   imu_ok_ = imu_ok_ && imu_sample.valid;
@@ -391,8 +534,7 @@ void robot_application::outer_task_cb() {
   if (operation_manager::take_bias_reset_req()) {
     state_estimator::reset_bias();
   }
-  const int8_t cr =
-      operation_manager::calib_update(now_ms, qualified, imu_ok_);
+  const int8_t cr = operation_manager::calib_update(now_ms, qualified, imu_ok_);
   if (cr >= 0) {
     link_session::notify_calib_result(static_cast<uint8_t>(cr),
                                       operation_manager::calib_seq(),
@@ -444,27 +586,39 @@ void robot_application::outer_task_cb() {
   }
 
   // リンク向け状態メールボックス更新＋イベント生成（FR-11, FR-18）。
-  const link_session::robot_state rs{enable_,
-                                     estop,
-                                     imu_ok_,
-                                     qualified,
-                                     tilt,
-                                     raw.x,
-                                     raw.y,
-                                     est_out_.euler[2],
-                                     pose.x,
-                                     pose.y,
-                                     pose_yaw,
-                                     vx,
-                                     vy,
-                                     est_out_.gyro_body[2],
-                                     imu_sample.specific_force,
-                                     imu_sample.gyro,
-                                     {static_cast<int32_t>(enc_count_[0].count()),
-                                      static_cast<int32_t>(enc_count_[1].count()),
-                                      static_cast<int32_t>(enc_count_[2].count())}};
+  const link_session::robot_state rs{
+      enable_,
+      estop,
+      imu_ok_,
+      qualified,
+      tilt,
+      raw.x,
+      raw.y,
+      est_out_.euler[2],
+      pose.x,
+      pose.y,
+      pose_yaw,
+      vx,
+      vy,
+      est_out_.gyro_body[2],
+      imu_sample.specific_force,
+      imu_sample.gyro,
+      {static_cast<int32_t>(enc_count_[0].count()),
+       static_cast<int32_t>(enc_count_[1].count()),
+       static_cast<int32_t>(enc_count_[2].count())}};
   link_session::publish_state(rs);
   link_session::generate_events(now_ms);
+
+  // FR-20: 200 Hz コンテキスト。motor_cmd は内側サーボが最新ティックで
+  // 出力した符号付き duty（本外側計算へは ZOH 入力として既に確定済み）。
+  const imu_capture::context_input capture_context{wheel_rate_, servo_out_.duty,
+                                                   est_out_.euler};
+  imu_capture::push_context(capture_context);
+  if (!capture_dump_signaled &&
+      imu_capture::get_state() == imu_capture::state::COMPLETE) {
+    capture_dump_signaled = true;
+    k_sem_give(&capture_dump_sem);
+  }
 
   ++outer_index_;
 }
