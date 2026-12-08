@@ -36,3 +36,4 @@
 | NFR-03 | 言語・アーキテクチャ規約を守る | [nonfunctional/NFR-03.md](nonfunctional/NFR-03.md) |
 | NFR-04 | 静的解析を常時クリーンに保つ | [nonfunctional/NFR-04.md](nonfunctional/NFR-04.md) |
 | NFR-05 | ビルド・デバッグを AI が自動実行できる | [nonfunctional/NFR-05.md](nonfunctional/NFR-05.md) |
+| NFR-06 | 環境振動下で姿勢推定精度と倒立を維持する | [nonfunctional/NFR-06.md](nonfunctional/NFR-06.md) |

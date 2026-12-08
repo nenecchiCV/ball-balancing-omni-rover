@@ -95,6 +95,15 @@ uart:~$ test stop       # 現在のテストを停止
 - `test link` と `test echo` は USART1 を排他利用する。`test link` 実行中は
   echo を無効化し、停止時に元の状態へ戻す。
 
+## 実環境受入試験
+
+環境振動耐性の受入試験は `tests/onboard/` ではなく本番ファームウェアで実施する
+システム試験とし、以下へ登録する。
+
+| 試験 | 対象 | 詳細仕様 |
+|---|---|---|
+| 環境振動受入 | E0〜E3 の振動下での姿勢推定・倒立・移動 | [vibration_acceptance.md](vibration_acceptance.md) |
+
 ## 推奨実施順序
 
 1. `test tick` — 制御タイムベースが 1 kHz で正しく動くこと。
