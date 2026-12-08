@@ -46,10 +46,13 @@ K_THREAD_DEFINE(link_thread, 2048, link_thread_entry, NULL, NULL, NULL,
 // NOLINTNEXTLINE: Zephyr のセマフォ静的生成に由来する警告。
 K_SEM_DEFINE(capture_dump_sem, 0, 1);
 
+// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
+// shell・制御タスク・ダンプスレッド間で共有するキャプチャ状態。
 lsm6dso::fifo_stats capture_fifo_start{};
 uint32_t capture_overrun_start = 0;
 volatile bool capture_dump_signaled = false;
 volatile bool capture_dump_active = false;
+// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
 void capture_dump_write(const char* line, int len) {
   if (len > 0) debug_uart::write(line, static_cast<uint32_t>(len));

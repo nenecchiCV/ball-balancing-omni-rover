@@ -84,10 +84,7 @@ bool lsm6dso::configure_fifo() {
   if (!write_reg(REG_FIFO_CTRL3, FIFO_CTRL3_BDR_833_BOTH)) return false;
   if (!write_reg(REG_FIFO_CTRL4, FIFO_CTRL4_TS_DEC1)) return false;
   k_msleep(1);
-  if (!write_reg(REG_FIFO_CTRL4, FIFO_CTRL4_TS_DEC1 | FIFO_CTRL4_STREAM_MODE)) {
-    return false;
-  }
-  return true;
+  return write_reg(REG_FIFO_CTRL4, FIFO_CTRL4_TS_DEC1 | FIFO_CTRL4_STREAM_MODE);
 }
 
 bool lsm6dso::init(const config& cfg) {
