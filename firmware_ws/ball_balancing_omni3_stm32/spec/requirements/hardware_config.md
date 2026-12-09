@@ -49,7 +49,7 @@
 - 加速度: ±4 g、ODR 833 Hz、感度 0.122 mg/LSB（1.19625e-3 m/s²/LSB）
 - ジャイロ: ±2000 dps、ODR 833 Hz、感度 70 mdps/LSB（1.22173e-3 rad/s/LSB）
 - FIFO: accel/gyro 同一 833 Hz batch、timestamp 各 slot、continuous mode。I2C1 は Fast-mode Plus 1 MHz とし、実機で波形とエラー率を確認する
-- 内蔵デジタルフィルタ（#21、詳細は `detail_design/device/lsm6dso.md`）: accel は LPF2 を ODR/45（≒18.5 Hz カットオフ）、gyro は LPF1 を FTYPE=100（≒96.6 Hz）で有効化する。gyro は 49.4 Hz 設定で閉ループ回帰が悪化した実績から、回帰合格を確認した ≒100 Hz 相当とした。ODR は 833 Hz を維持する（1.667 kHz は制御・FIFO 排出との整合が取れず、カットオフ候補 ≒18.5/16.7 Hz がほぼ同等のため）。フィルタは `lsm6dso` ドライバの直接 I2C アクセスで設定・読み戻し検証し、整定待機後に FIFO batch を開始する。プリフィルタ波形の計測用に `config.enable_builtin_filters` で無効化できる。
+- 内蔵デジタルフィルタ（#21、詳細は `detail_design/device/lsm6dso.md`）: accel は LPF2 を ODR/20（≒41.7 Hz カットオフ）、gyro は LPF1 を FTYPE=100（≒96.6 Hz）で有効化する。accel ODR/45（≒18.5 Hz）と gyro 49.4 Hz（FTYPE=101）は閉ループ回帰で悪化した実績から、回帰合格を確認したこの組合せとした。ODR は 833 Hz を維持する（1.667 kHz は制御・FIFO 排出との整合が取れないため）。フィルタは `lsm6dso` ドライバの直接 I2C アクセスで設定・読み戻し検証し、整定待機後に FIFO batch を開始する。プリフィルタ波形の計測用に `config.enable_builtin_filters` で無効化できる。
 - 加速度レンジ飽和の評価: NFR-06 の暫定振動レベルに対し、E2 床ピーク 1.5 m/s² が構造共振（Q≒14 想定）で機上 ≒21 m/s² まで増幅されても、重力 9.81 m/s²＋運動・自励成分を合わせた総和 ≒3.3 G で ±4 g レンジを下回る。余裕は 2 割弱と小さく、内蔵 LPF は AD 変換後のデジタル処理のため飽和対策にはならない。#20 の機上計測で実ピークを確認することが前提である。
 - 出力は比力（specific force）。静止時は +1 g が鉛直上向きに観測される。
 - 機体座標系: +X は P0 モータ方向、+Z は鉛直上向き（右ねじ系）。

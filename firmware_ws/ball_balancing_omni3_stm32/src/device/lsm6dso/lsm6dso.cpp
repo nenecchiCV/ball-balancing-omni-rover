@@ -36,8 +36,8 @@ constexpr uint8_t CTRL4_C_LPF1_SEL_G = 0x02;
 constexpr uint8_t CTRL6_C_FTYPE_MASK = 0x07;
 constexpr uint8_t CTRL6_C_FTYPE_97HZ = 0x04;
 constexpr uint8_t CTRL8_XL_HPCF_XL_MASK = 0xE0;
-constexpr uint8_t CTRL8_XL_HPCF_XL_ODR45 = 0x60;
-// LPF2（fc ≒ 18.5 Hz）の整定時間 4τ 強。フィルタ有効化から FIFO 流開始
+constexpr uint8_t CTRL8_XL_HPCF_XL_ODR20 = 0x40;
+// LPF2（fc ≒ 41.7 Hz）の整定時間 10τ 強。フィルタ有効化から FIFO 流開始
 // までに挿み、未整定の出力が FIFO へ残らないようにする。
 constexpr uint32_t FILTER_SETTLE_MS = 40;
 constexpr uint16_t FIFO_MAX_WORDS = 512;
@@ -93,7 +93,7 @@ bool lsm6dso::configure_fifo() {
   if (!write_reg(REG_TIMESTAMP2, TIMESTAMP_RESET_VALUE)) return false;
   if (!modify_reg(REG_CTRL10_C, CTRL10_TIMESTAMP_EN, 0)) return false;
   // 内蔵 LPF を FIFO batch 開始前に有効化し、整定待機後に FIFO を開始する
-  //（#21）。振動計測用途では enable_builtin_filters=false で無効化できる。
+  // （#21）。振動計測用途では enable_builtin_filters=false で無効化できる。
   if (enable_filters_) {
     if (!configure_filters()) return false;
     k_msleep(FILTER_SETTLE_MS);
@@ -107,12 +107,14 @@ bool lsm6dso::configure_fifo() {
 }
 
 bool lsm6dso::configure_filters() {
-  // accel: LPF2_XL_EN=1・HPCF_XL=ODR/45（ODR 833 Hz 時 ≒18.5 Hz）。
+  // accel: LPF2_XL_EN=1・HPCF_XL=ODR/20（ODR 833 Hz 時 ≒41.7 Hz）。
   // gyro: LPF1_SEL_G=1・FTYPE=100（ODR 833 Hz 時 ≒96.6 Hz）。
-  // gyro のカットオフは閉ループ回帰（rev2 hold/stepX、G-02）で 49.4 Hz
-  // （FTYPE=101）が性能を悪化させたため、回帰合格を確認した 96.6 Hz とした。
+  // accel のカットオフは閉ループ回帰（rev2 hold、G-02）で ODR/45
+  // （≒18.5 Hz）が等速ドリフトを引き起こしたため、回帰合格を確認した
+  // ODR/20 とした。gyro も 49.4 Hz（FTYPE=101）で悪化が報告されたため
+  // 96.6 Hz とする（PR #33 レビュー対応）。
   // 書込み後に設定ビットを読み戻して検証する。
-  if (!modify_reg(REG_CTRL8_XL, CTRL8_XL_HPCF_XL_ODR45,
+  if (!modify_reg(REG_CTRL8_XL, CTRL8_XL_HPCF_XL_ODR20,
                   CTRL8_XL_HPCF_XL_MASK)) {
     return false;
   }
@@ -129,7 +131,7 @@ bool lsm6dso::configure_filters() {
       !read_regs(REG_CTRL4_C, &v4, 1) || !read_regs(REG_CTRL6_C, &v6, 1)) {
     return false;
   }
-  return ((v8 & CTRL8_XL_HPCF_XL_MASK) == CTRL8_XL_HPCF_XL_ODR45) &&
+  return ((v8 & CTRL8_XL_HPCF_XL_MASK) == CTRL8_XL_HPCF_XL_ODR20) &&
          ((v1 & CTRL1_XL_LPF2_XL_EN) == CTRL1_XL_LPF2_XL_EN) &&
          ((v4 & CTRL4_C_LPF1_SEL_G) == CTRL4_C_LPF1_SEL_G) &&
          ((v6 & CTRL6_C_FTYPE_MASK) == CTRL6_C_FTYPE_97HZ);
