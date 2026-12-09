@@ -24,6 +24,8 @@
 | FR-16 | 車輪ごとの駆動不感帯補償を wheel_servo へ適用する | [functional/FR-16.md](functional/FR-16.md) |
 | FR-17 | パラメータ取得・設定と不感帯掃引同定をリンク経由で提供する | [functional/FR-17.md](functional/FR-17.md) |
 | FR-18 | IMU・エンコーダの生データをプロトコルイベントとして送出する | [functional/FR-18.md](functional/FR-18.md) |
+| FR-19 | IMU FIFO から加速度・角速度の全サンプルを取得する | [functional/FR-19.md](functional/FR-19.md) |
+| FR-20 | IMU 全サンプルと制御コンテキストを 4 s キャプチャし UART ダンプする | [functional/FR-20.md](functional/FR-20.md) |
 
 ## 非機能要求
 
@@ -34,3 +36,4 @@
 | NFR-03 | 言語・アーキテクチャ規約を守る | [nonfunctional/NFR-03.md](nonfunctional/NFR-03.md) |
 | NFR-04 | 静的解析を常時クリーンに保つ | [nonfunctional/NFR-04.md](nonfunctional/NFR-04.md) |
 | NFR-05 | ビルド・デバッグを AI が自動実行できる | [nonfunctional/NFR-05.md](nonfunctional/NFR-05.md) |
+| NFR-06 | 環境振動下で姿勢推定精度と倒立を維持する | [nonfunctional/NFR-06.md](nonfunctional/NFR-06.md) |

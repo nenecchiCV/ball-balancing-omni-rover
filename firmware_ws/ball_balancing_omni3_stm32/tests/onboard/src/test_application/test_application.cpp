@@ -47,9 +47,10 @@ bool test_application::init() {
   // device — main.cpp と同じ実機軸マップ（hardware_config.md 参照）:
   // 加速度は全軸反転、角速度は反転後の機体座標で無変換が右ネジ正転。
   const bool imu_ok = lsm6dso::init(
-      {DEVICE_DT_GET(DT_ALIAS(imu0)),
+      {DEVICE_DT_GET(DT_ALIAS(imu0)), I2C_DT_SPEC_GET(DT_ALIAS(imu0)),
        {{{-1.0F, 0.0F, 0.0F}, {0.0F, -1.0F, 0.0F}, {0.0F, 0.0F, -1.0F}}},
        mat_identity3()});
+  if (imu_ok) lsm6dso::start();
   motors_[0].init({&pwm_a_[0], &pwm_b_[0]});
   motors_[1].init({&pwm_a_[1], &pwm_b_[1]});
   motors_[2].init({&pwm_a_[2], &pwm_b_[2]});

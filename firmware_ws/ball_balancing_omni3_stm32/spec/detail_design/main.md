@@ -32,6 +32,7 @@
 - [imu_sample](common/imu_sample.md)
 - [link_protocol](common/link_protocol.md)
 - [param_store](common/param_store.md)
+- [lsm6dso_fifo](common/lsm6dso_fifo.md)
 
 ### peripheral
 - [gpio_pin](peripheral/gpio_pin.md)
@@ -61,6 +62,7 @@
 - [tune_deadzone](feature/tune_deadzone.md)
 - [odometry](feature/odometry.md)
 - [position_controller](feature/position_controller.md)
+- [imu_capture](feature/imu_capture.md)
 
 ### manager
 - [task_scheduler](manager/task_scheduler.md)

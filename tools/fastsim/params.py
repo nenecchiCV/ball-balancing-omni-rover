@@ -285,3 +285,92 @@ cmd = dict(
 # be pushed out from under the rover harder than the ground contact's
 # tangential grip allows.  Rubber-sprayed ball on floor: ~0.4 effective.
 escape_mu = 0.4
+
+# IMU acquisition realism, mirrored from ballbotRev1Parameters.m.  The
+# default polling mode reproduces the current latest-register 200 Hz read;
+# fifoDecimate models a firmware-side anti-alias decimation path.
+imu = dict(
+    enabled=True,
+    noiseSeed=20261015,
+    odrHz=833.0,
+    multiRateEnabled=True,
+    acquisitionMode="polling",
+    fifoDecimationTaps=0,
+    decimationCoefficients=np.zeros(0),
+    accelLowPassEnabled=False,
+    gyroLowPassEnabled=False,
+    accelLowPassCutoffHz=100.0,
+    gyroLowPassCutoffHz=100.0,
+    lowPassOrder=1,
+    gyroNoiseDensity=3.8e-3*np.pi/180,
+    accelNoiseDensity=75e-6*G,
+    gyroQuantum=4000*(np.pi/180)/65536,
+    accelQuantum=8*G/65536,
+    gyroBias=np.zeros(3),
+    accelBias=np.zeros(3),
+    vibrationAmplitude=0.0,
+    vibrationFrequencyHz=37.0,
+    vibrationAxis=np.array([1.0, 0.0, 0.0]),
+)
+
+
+def vibration_params(environment="E0"):
+    """Environment-class vibration parameters mirrored from MATLAB.
+
+    E0 quiet rigid floor; E1 continuous walking 1-3 m away on wood;
+    E2 close walking/running and household impacts; E3 E1 floor plus
+    maximum-speed self-excitation.  Units are SI (see
+    ballbotVibrationParameters.m).
+    """
+    env = str(environment).upper()
+    vib = dict(
+        environment=env,
+        floor=dict(
+            enabled=False, stepRateHz=1.8, startTime=0.10,
+            horizontalImpulseVelocity=0.006,
+            verticalImpulseVelocity=0.010,
+            horizontalNaturalFrequencyHz=14.0,
+            verticalNaturalFrequencyHz=18.0,
+            horizontalQ=8.0, verticalQ=9.0,
+            horizontalAxisWorld=np.array([1.0, 0.0, 0.0]),
+            plantCouplingEnabled=True, plantAccelerationScale=1.0),
+        structure=dict(
+            enabled=True,
+            frequencyHz=np.array([42.0, 42.0, 65.0]),
+            Q=np.array([14.0, 14.0, 10.0])),
+        self=dict(
+            enabled=False, rollerCount=12.0,
+            referenceWheelSpeed=8.0, rollerAmplitude=0.12,
+            rollerHarmonics=np.array([1.0, 2.0]),
+            rollerHarmonicGain=np.array([1.0, 0.35]),
+            rollerAxisBody=np.array([0.0, 0.0, 1.0]),
+            pwmFrequencyHz=20.0e3, pwmAmplitude=0.020,
+            pwmAxisBody=np.array([1.0, 0.0, 0.0])),
+        broadband=dict(enabled=False, noiseDensity=0.004, seed=20261209),
+        playback=dict(
+            enabled=False, file="", time=np.zeros(0),
+            accelBody=np.zeros((0, 3)), gyroBody=np.zeros((0, 3)),
+            accelWorld=np.zeros((0, 3)), loop=False, meanRemoval=False,
+            scale=1.0, plantCouplingEnabled=True),
+    )
+    if env == "E0":
+        pass
+    elif env == "E1":
+        vib["floor"]["enabled"] = True
+        vib["broadband"]["enabled"] = True
+    elif env == "E2":
+        vib["floor"].update(
+            enabled=True, stepRateHz=2.2,
+            horizontalImpulseVelocity=0.012,
+            verticalImpulseVelocity=0.020,
+            horizontalNaturalFrequencyHz=18.0,
+            verticalNaturalFrequencyHz=24.0,
+            horizontalQ=7.0, verticalQ=8.0)
+        vib["broadband"].update(enabled=True, noiseDensity=0.008)
+    elif env == "E3":
+        vib["floor"]["enabled"] = True
+        vib["broadband"].update(enabled=True, noiseDensity=0.006)
+        vib["self"]["enabled"] = True
+    else:
+        raise ValueError(f"unknown vibration environment {environment}")
+    return vib
