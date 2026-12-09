@@ -10,7 +10,11 @@ namespace {
 
 // LSM6DSO/LSM6DSOX レジスタ（stmemsc lsm6dso_reg.h の必要部）。
 constexpr uint8_t REG_WHO_AM_I = 0x0F;
+constexpr uint8_t REG_CTRL1_XL = 0x10;
 constexpr uint8_t REG_CTRL3_C = 0x12;
+constexpr uint8_t REG_CTRL4_C = 0x13;
+constexpr uint8_t REG_CTRL6_C = 0x15;
+constexpr uint8_t REG_CTRL8_XL = 0x17;
 constexpr uint8_t REG_CTRL10_C = 0x19;
 constexpr uint8_t REG_FIFO_CTRL3 = 0x09;
 constexpr uint8_t REG_FIFO_CTRL4 = 0x0A;
@@ -27,6 +31,15 @@ constexpr uint8_t FIFO_CTRL3_BDR_833_BOTH = 0x77;
 constexpr uint8_t FIFO_CTRL4_TS_DEC1 = 0x40;
 constexpr uint8_t FIFO_CTRL4_STREAM_MODE = 0x06;
 constexpr uint8_t FIFO_STATUS2_OVR_LATCHED = 0x08;
+constexpr uint8_t CTRL1_XL_LPF2_XL_EN = 0x02;
+constexpr uint8_t CTRL4_C_LPF1_SEL_G = 0x02;
+constexpr uint8_t CTRL6_C_FTYPE_MASK = 0x07;
+constexpr uint8_t CTRL6_C_FTYPE_49HZ = 0x05;
+constexpr uint8_t CTRL8_XL_HPCF_XL_MASK = 0xE0;
+constexpr uint8_t CTRL8_XL_HPCF_XL_ODR45 = 0x60;
+// LPF2（fc ≒ 18.5 Hz）の整定時間 4τ 強。フィルタ有効化から FIFO 流開始
+// までに挿み、未整定の出力が FIFO へ残らないようにする。
+constexpr uint32_t FILTER_SETTLE_MS = 40;
 constexpr uint16_t FIFO_MAX_WORDS = 512;
 constexpr uint16_t BURST_WORDS = 20;
 constexpr uint16_t WORD_SIZE = 7;
@@ -79,12 +92,43 @@ bool lsm6dso::configure_fifo() {
   // timestamp counter reset は TIMESTAMP2 への AAh 書込み。
   if (!write_reg(REG_TIMESTAMP2, TIMESTAMP_RESET_VALUE)) return false;
   if (!modify_reg(REG_CTRL10_C, CTRL10_TIMESTAMP_EN, 0)) return false;
+  // 内蔵 LPF を FIFO batch 開始前に有効化し、整定待機後に FIFO を開始する
+  // （#21）。
+  if (!configure_filters()) return false;
+  k_msleep(FILTER_SETTLE_MS);
   // accel/gyro とも 833 Hz batch。continuous mode 投入前に bypass で FIFO を
   // クリアし、timestamp は各 slot（decimation=1）へ記録する。
   if (!write_reg(REG_FIFO_CTRL3, FIFO_CTRL3_BDR_833_BOTH)) return false;
   if (!write_reg(REG_FIFO_CTRL4, FIFO_CTRL4_TS_DEC1)) return false;
   k_msleep(1);
   return write_reg(REG_FIFO_CTRL4, FIFO_CTRL4_TS_DEC1 | FIFO_CTRL4_STREAM_MODE);
+}
+
+bool lsm6dso::configure_filters() {
+  // accel: LPF2_XL_EN=1・HPCF_XL=ODR/45（ODR 833 Hz 時 ≒18.5 Hz）。
+  // gyro: LPF1_SEL_G=1・FTYPE=101（ODR 833 Hz 時 ≒49.4 Hz）。
+  // 書込み後に設定ビットを読み戻して検証する。
+  if (!modify_reg(REG_CTRL8_XL, CTRL8_XL_HPCF_XL_ODR45,
+                  CTRL8_XL_HPCF_XL_MASK)) {
+    return false;
+  }
+  if (!modify_reg(REG_CTRL1_XL, CTRL1_XL_LPF2_XL_EN, 0)) return false;
+  if (!modify_reg(REG_CTRL4_C, CTRL4_C_LPF1_SEL_G, 0)) return false;
+  if (!modify_reg(REG_CTRL6_C, CTRL6_C_FTYPE_49HZ, CTRL6_C_FTYPE_MASK)) {
+    return false;
+  }
+  uint8_t v8 = 0;
+  uint8_t v1 = 0;
+  uint8_t v4 = 0;
+  uint8_t v6 = 0;
+  if (!read_regs(REG_CTRL8_XL, &v8, 1) || !read_regs(REG_CTRL1_XL, &v1, 1) ||
+      !read_regs(REG_CTRL4_C, &v4, 1) || !read_regs(REG_CTRL6_C, &v6, 1)) {
+    return false;
+  }
+  return ((v8 & CTRL8_XL_HPCF_XL_MASK) == CTRL8_XL_HPCF_XL_ODR45) &&
+         ((v1 & CTRL1_XL_LPF2_XL_EN) == CTRL1_XL_LPF2_XL_EN) &&
+         ((v4 & CTRL4_C_LPF1_SEL_G) == CTRL4_C_LPF1_SEL_G) &&
+         ((v6 & CTRL6_C_FTYPE_MASK) == CTRL6_C_FTYPE_49HZ);
 }
 
 bool lsm6dso::init(const config& cfg) {

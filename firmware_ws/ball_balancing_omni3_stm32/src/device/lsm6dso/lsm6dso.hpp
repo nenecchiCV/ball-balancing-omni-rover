@@ -66,6 +66,7 @@ class lsm6dso {
   static bool read_regs(uint8_t reg, uint8_t* data, uint16_t len);
   static bool modify_reg(uint8_t reg, uint8_t set_mask, uint8_t clear_mask);
   static bool configure_fifo();
+  static bool configure_filters();
   static void push_fifo_sample(fifo_sample& s);
 
   static inline const struct device* dev_ = nullptr;

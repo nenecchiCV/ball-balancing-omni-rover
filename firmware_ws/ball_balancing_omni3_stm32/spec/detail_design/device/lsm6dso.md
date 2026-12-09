@@ -1,6 +1,6 @@
 # lsm6dso
 
-LSM6DSOX IMU（static class、FR-19）。Zephyr sensor ドライバがレンジ・ODR を初期化した後、FIFO 制御だけは本クラスが直接 I2C レジスタアクセスで行う。直接アクセスは本コンポーネントに閉じ込め、上位層は復号済みサンプルのみを参照する。
+LSM6DSOX IMU（static class、FR-19）。Zephyr sensor ドライバがレンジ・ODR を初期化した後、内蔵 LPF 設定と FIFO 制御は本クラスが直接 I2C レジスタアクセスで行う。直接アクセスは本コンポーネントに閉じ込め、上位層は復号済みサンプルのみを参照する。
 
 ## 公開型
 
@@ -22,7 +22,7 @@ struct fifo_stats {
 
 ## 公開関数
 
-- `static bool init(const config&)` — sensor デバイスと I2C 準備を検査し、`WHO_AM_I` を直接読んで照合する。`CTRL3_C.IF_INC/BDU` を設定し、timestamp を有効化、FIFO を bypass でクリアした後、accel/gyro とも 833 Hz batch・timestamp decimation 1・continuous mode へ設定する。成功時 true。
+- `static bool init(const config&)` — sensor デバイスと I2C 準備を検査し、`WHO_AM_I` を直接読んで照合する。`CTRL3_C.IF_INC/BDU` を設定し、timestamp を有効化、内蔵 LPF（下記「内蔵フィルタ」）を有効化して読み戻し検証した後、フィルタ整定待機（`FILTER_SETTLE_MS` = 40 ms）を挟んで FIFO を bypass でクリアし、accel/gyro とも 833 Hz batch・timestamp decimation 1・continuous mode へ設定する。成功時 true。レジスタ書込み・読み戻しのいずれかが失敗した場合は false。
 - `static void start()` — FIFO 排出スレッドを開始する。スレッドは 2 ms 周期で `FIFO_STATUS1/2` を読み、ワード数分だけ `FIFO_DATA_OUT_TAG` から 7 B 倍数の連続バースト読出しを行い、`common/lsm6dso_fifo::decoder` へ入力する。
 - `static sample read()` — FIFO 由来の最新サンプルを SI 単位へ換算し、加速度は `accel_axis_map`、角速度は `gyro_axis_map` で機体軸へ写像して返す。未取得時、または最新サンプルの取得から `LATEST_STALE_MS`（50 ms）を超えた場合（排出スレッド停止・I2C 連続失敗）は `valid=false`。
 - `static uint16_t read_fifo(const fifo_span&)` — 前回呼出し以降に内部リングへ入った全サンプルを、呼出し側配列へ最大 `capacity` 件コピーして件数を返す。I2C アクセスは行わず、制御スレッドでは短いクリティカルコピーのみで済む。
@@ -36,6 +36,28 @@ LSM6DSOX FIFO --(低優先度スレッド, I2C burst)--> decoder --> 内部リ�
 ```
 
 排出スレッドは `K_PRIO_PREEMPT(6)` の低優先度で、制御スレッド（main）より先に実行されない。内部リングが満杯なら最古サンプルではなく新規サンプルを捨て、`queue_dropped` と総合 `fifo_dropped` に記録し、次サンプルへ `QUEUE_DROP` を付ける。latest cache はリングの空きにかかわらず毎サンプル更新し、`read_fifo()` を呼ばず `read()` だけを使う呼出し側（オンボードテスト等）でも最新値を返す。I2C エラーは `i2c_error` に計数し、最新値を更新しない。
+
+## 内蔵フィルタ（#21）
+
+構造共振・自励振動の高域成分が推定器へ混入するのを抑えるため、LSM6DSO のデジタル LPF を有効化する。重力方向観測に必要な帯域（<0.3 Hz）と倒立制御帯域（約 2 Hz）に対し振動帯域（>8〜30 Hz）は十分離れており、間にカットオフを置く。`configure_filters()` で設定し、書込みビットを読み戻して検証する。
+
+| 信号 | フィルタ | レジスタ設定 | カットオフ（ODR 833 Hz 時） |
+|---|---|---|---|
+| accel | LPF2（LPF2_XL_EN=1） | `CTRL8_XL.HPCF_XL` = `011`（ODR/45） | ≒18.5 Hz |
+| gyro | LPF1（LPF1_SEL_G=1） | `CTRL6_C.FTYPE` = `101` | 49.4 Hz |
+
+設計上の判断:
+
+- ODR は 833 Hz を維持する。1.667 kHz は制御・FIFO 排出との整合が取れず、カットオフ候補（ODR/45@833 Hz ≒18.5 Hz と ODR/100@1667 Hz ≒16.7 Hz）がほぼ同等のため、既存設計に合わせて 833 Hz を採る。
+- accel LPF2 を通すと FIFO・出力レジスタの両方にフィルタ後データが載る。gyro の HPF は使わない（傾斜推定用のバイアス保持のため）。
+- `FASTSETTL_MODE_XL` はパワーダウン復帰時専用のため使わず、有効化後 `FILTER_SETTLE_MS` = 40 ms（fc ≒18.5 Hz の 4τ 強）を待ってから FIFO を開始し、未整定出力がサンプルへ混入しないようにする。
+
+群遅延と位相余裕への影響（#25 へ共有する評価値）:
+
+- ST は内部フィルタの伝達関数を公開していないため、各段をカットオフ fc の 1 次 IIR 相当として見積もる。群遅延 ≒ 1/(2πfc): accel ≒8.6 ms、gyro ≒3.2 ms。
+- 1.5 Hz（倒立極の代表周波数）での位相遅れ: accel atan(1.5/18.5) ≒ 4.6°、gyro atan(1.5/49.4) ≒ 1.7°、合計 ≒ 6.4°。実効次数が 2 次の場合はおよそ倍となるため、位相余裕の最終評価は #25 の開ループ解析と実機確認で決める。
+- 高域減衰（1 次近似）: 30 Hz で ≒ −5.5 dB、100 Hz で ≒ −14.8 dB、416 Hz（ナイキスト）で ≒ −27 dB。>30 Hz 帯域の構造共振・自励成分を内蔵フィルタ段で減衰させ、残分は推定器のロバスト性で吸収する方針。
+- フォールバック: 位相遅れが許容できない場合は `HPCF_XL` = `010`（ODR/20 ≒ 41.7 Hz、1.5 Hz 位相遅れ ≒ 2.1°）への変更を候補とする。変更は `CTRL8_XL_HPCF_XL_ODR45` の定数値のみで切替可能。
 
 ## I2C 帯域とクロック
 
