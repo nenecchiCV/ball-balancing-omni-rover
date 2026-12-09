@@ -16,7 +16,8 @@ void imu_capture::init() {
 bool imu_capture::start() {
   bool accepted = false;
   const unsigned int key = irq_lock();
-  if (state_ != state::CAPTURING) {
+  // COMPLETE はダンプ待ち・ダンプ中でバッファを読出し中のため受理しない。
+  if (state_ == state::IDLE) {
     imu_write_ = 0;
     context_write_ = 0;
     capture_dropped_ = 0;

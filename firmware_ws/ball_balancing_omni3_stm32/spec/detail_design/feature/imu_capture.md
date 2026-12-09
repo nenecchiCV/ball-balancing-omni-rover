@@ -26,11 +26,12 @@ struct stats {
 ## 公開関数
 
 - `static void init()` — 状態・カウンタ・書込み index を初期化する。バッファ内容はゼロ初期化に依存し、毎回の消去は行わない。
-- `static bool start()` — `IDLE`/`COMPLETE` から `CAPTURING` へ遷移し、書込み index とカウンタをリセットする。`CAPTURING` 中は false。
+- `static bool start()` — `IDLE` から `CAPTURING` へ遷移し、書込み index とカウンタをリセットする。`CAPTURING` 中と、ダンプ待ち・ダンプ中の `COMPLETE` では false を返し、読出し中のバッファを保持する。ダンプ完了時の `finish_dump()` で `IDLE` へ戻った後に再取得できる。
 - `static void stop()` — 取得を中断して `IDLE` へ戻す。自動ダンプは行わない。
 - `static void push_imu(const lsm6dso_fifo::sample&)` — `CAPTURING` 中、生 6 軸 int16 と flags を静的リングへ追加する。4 s 相当のサンプル数へ達したら `COMPLETE` にする。
 - `static void push_context(const context_input&)` — `CAPTURING` 中、200 Hz コンテキストを固定小数点へ量子化して静的リングへ追加する。
 - `static state get_state()` / `static stats get_stats()` — shell・ダンプスレッド用の状態参照。
+- `static void finish_dump()` — ダンプスレッドが送出完了後に呼び、`COMPLETE` から `IDLE` へ戻す。
 - `static uint16_t imu_count()` / `context_count()`、`*_at(index)` — ダンプ整形用の読出し。`COMPLETE` 後もバッファを保持する。
 
 ## 内部状態

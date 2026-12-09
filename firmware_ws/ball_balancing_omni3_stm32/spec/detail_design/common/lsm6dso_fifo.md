@@ -32,7 +32,7 @@ class decoder;
 
 ## 処理詳細
 
-- tag byte は bit7..3 が sensor tag、bit2..1 が `TAG_CNT`、bit0 が parity。全 1 ビット数が偶数のワードのみ有効とする。
+- tag byte は bit7..3 が sensor tag、bit2..1 が `TAG_CNT`、bit0 が parity。全 1 ビット数が偶数のワードを正常とし、不一致は `tag_error` に計数して次サンプルへ `TAG_ERROR` を付けたうえで復号を続ける（下記の適応事項）。
 - gyro `0x01`、accel `0x02`、timestamp `0x04` を対象とし、それ以外は `unexpected_tag` に計数して読み捨てる。
 - 6 B data は little-endian とし、gyro/accel は X/Y/Z の int16、timestamp は下位 4 B の uint32 として復号する。
 - `TAG_CNT` ごとに gyro/accel/timestamp の到着ビットを保持し、3 種類が揃った時点で 1 サンプルを出力する。順序には依存しない。
@@ -42,3 +42,5 @@ class decoder;
 ## MATLAB との対応・適応事項
 
 MATLAB 側解析は復号済みの int16 生値と時刻だけを使う。フィルタリング・単位換算・軸写像は本コンポーネントでは行わず `device/lsm6dso` 以降で行う。
+
+parity の極性（偶数/奇数）はデータシート上で明記がなく、実機で未確認である。parity 不一致を破棄条件にすると、極性が逆だった場合に全ワードが破棄され制御用 IMU 経路が失われるため、不一致は診断扱いとする。破損ワードは sensor 種別・`TAG_CNT` pairing・timestamp 連続性の検査で検出する。実機キャプチャで `tag_error` が全ワードに対して計上される場合は、極性を反転して本扱いを見直す。

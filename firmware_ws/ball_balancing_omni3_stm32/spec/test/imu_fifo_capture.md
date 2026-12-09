@@ -6,7 +6,7 @@ FR-19/FR-20 のキャプチャ取得手順・ダンプ形式・合否基準を�
 
 1. 実機ソフトを書き込み、USART2（115200 8N1）の shell を開く。
 2. 必要に応じて `bb start` またはリンクから倒立動作を開始する。
-3. `bb imucap start` を実行する。`state=capturing` が返れば取得を開始している。
+3. `bb imucap start` を実行する。`state=capturing` が返れば取得を開始している。取得中・ダンプ待ち・ダンプ中は `imucap busy` を返して拒否し、進行中のキャプチャを保護する。
 4. 約 4 s 後にダンプスレッドが debug UART へテキスト CSV を自動送出する。送出はデータ量に応じて数十秒かかる。
 5. `bb imucap` で状態、`bb status` で `overrun`・最大実行時間を確認する。
 

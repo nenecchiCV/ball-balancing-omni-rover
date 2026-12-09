@@ -45,8 +45,14 @@ void imu_capture_tests() {
   }
   CHECK_TRUE(imu_capture::get_state() == imu_capture::state::COMPLETE);
   CHECK_TRUE(imu_capture::imu_count() == imu_capture::TARGET_IMU_SAMPLES);
+  // ダンプ待ち・ダンプ中（COMPLETE）の再 start はバッファを保護して拒否する。
+  CHECK_TRUE(!imu_capture::start());
+  CHECK_TRUE(imu_capture::imu_count() == imu_capture::TARGET_IMU_SAMPLES);
   imu_capture::finish_dump();
   CHECK_TRUE(imu_capture::get_state() == imu_capture::state::IDLE);
+  CHECK_TRUE(imu_capture::start());
+  CHECK_TRUE(imu_capture::imu_count() == 0);
+  imu_capture::stop();
 }
 
 }  // namespace bb

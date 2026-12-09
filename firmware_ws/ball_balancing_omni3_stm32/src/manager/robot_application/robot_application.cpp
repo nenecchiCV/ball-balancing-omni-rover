@@ -130,6 +130,8 @@ void capture_dump_thread_cb(void* a, void* b, void* c) {
     capture_dump_active = true;
     dump_capture_lines();
     capture_dump_active = false;
+    // finish_dump() で IDLE へ戻した後にフラグを下ろす。以降の start を
+    // 受理し、次の COMPLETE で再びダンプを起動できる。
     capture_dump_signaled = false;
   }
 }
@@ -323,13 +325,16 @@ int imucap_cmd_cb(const struct shell* sh, size_t argc, char** argv) {
     return 0;
   }
   if (strcmp(argv[1], "start") == 0) {
-    capture_fifo_start = lsm6dso::get_fifo_stats();
-    capture_overrun_start = task_scheduler::overrun_count();
-    if (!imu_capture::start()) {
-      shell_error(sh, "imucap already capturing");
+    // 基準値は受理前に一時取得し、受理時のみ反映する。取得中・ダンプ中の
+    // 再 start で進行中キャプチャの基準やバッファを壊さない。
+    const lsm6dso::fifo_stats fifo_start = lsm6dso::get_fifo_stats();
+    const uint32_t overrun_start = task_scheduler::overrun_count();
+    if (capture_dump_signaled || !imu_capture::start()) {
+      shell_error(sh, "imucap busy (capturing or dumping)");
       return -EBUSY;
     }
-    capture_dump_signaled = false;
+    capture_fifo_start = fifo_start;
+    capture_overrun_start = overrun_start;
     shell_print(sh, "imucap state=capturing");
     return 0;
   }
@@ -481,18 +486,26 @@ void robot_application::outer_task_cb() {
 
   // FR-19: FIFO 復号済みの全サンプルを消費する。I2C 排出は低優先度
   // スレッド済みのため、ここでは内部リングからの短いコピーのみ行う。
-  lsm6dso::fifo_sample fifo_samples[16] = {};
-  const uint16_t fifo_count =
-      lsm6dso::read_fifo({fifo_samples, static_cast<uint16_t>(16)});
+  // 排出遅延でリングに 16 件超が溜まっていても最新サンプルを推定へ渡す
+  // よう、空になるまで読み切る（内部リング容量 64 件で有界）。
+  constexpr uint16_t FIFO_CHUNK = 16;
+  lsm6dso::fifo_sample fifo_samples[FIFO_CHUNK] = {};
   lsm6dso::sample imu_sample{};
-  if (fifo_count > 0) {
+  bool have_fifo_sample = false;
+  for (;;) {
+    const uint16_t fifo_count = lsm6dso::read_fifo({fifo_samples, FIFO_CHUNK});
     for (uint16_t i = 0; i < fifo_count; ++i) {
       imu_capture::push_imu(fifo_samples[i]);
     }
-    imu_sample = lsm6dso::convert_latest(fifo_samples[fifo_count - 1]);
-  } else {
-    imu_sample = lsm6dso::read();
+    if (fifo_count > 0) {
+      imu_sample = lsm6dso::convert_latest(fifo_samples[fifo_count - 1]);
+      have_fifo_sample = true;
+    }
+    if (fifo_count < FIFO_CHUNK) break;
   }
+  // 新規サンプルが無い周期は最新キャッシュを使う。排出停止で鮮度上限を
+  // 超えた場合は valid=false となり imu_ok_ が落ちる。
+  if (!have_fifo_sample) imu_sample = lsm6dso::read();
   wheel_rate_ = wheel_speed_meter::update();
   est_out_ = state_estimator::step(imu_sample, wheel_rate_, dt);
   imu_ok_ = imu_ok_ && imu_sample.valid;

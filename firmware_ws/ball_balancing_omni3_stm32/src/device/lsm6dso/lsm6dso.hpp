@@ -58,6 +58,9 @@ class lsm6dso {
 
  private:
   static constexpr uint16_t QUEUE_CAPACITY = 64;
+  // 最新値の鮮度上限。排出周期 2 ms・制御周期 5 ms に対し十分長く、
+  // FIFO 排出が止まった場合は read() を valid=false にする。
+  static constexpr uint32_t LATEST_STALE_MS = 50;
 
   static bool write_reg(uint8_t reg, uint8_t value);
   static bool read_regs(uint8_t reg, uint8_t* data, uint16_t len);
@@ -75,6 +78,7 @@ class lsm6dso {
   static inline volatile uint32_t queue_read_ = 0;
   static inline volatile uint32_t queue_write_ = 0;
   static inline fifo_sample latest_{};
+  static inline volatile uint32_t latest_uptime_ms_ = 0;
   static inline volatile bool latest_valid_ = false;
   static inline volatile bool queue_drop_pending_ = false;
   static inline volatile uint32_t i2c_error_count_ = 0;

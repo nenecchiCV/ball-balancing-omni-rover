@@ -46,10 +46,13 @@ void decoder::note_incomplete(slot_state& slot) {
 bool decoder::push_word(const uint8_t* word, sample* out) {
   if (word == nullptr || out == nullptr) return false;
   const uint8_t tag = word[0];
+  // parity 極性は実機未確認のため、不一致は計数・フラグ付けに留めて復号を
+  // 続ける。極性が逆でも制御用 IMU 経路を失わず、キャプチャの TAG_ERROR と
+  // tag_error 計数で検出できる。sensor 種別・TAG_CNT・timestamp 連続性の
+  // 検査で破損ワードの大半は別途検出される。
   if (!tag_parity_ok(tag)) {
     ++stats_.tag_error;
     tag_error_pending_ = true;
-    return false;
   }
   const uint8_t sensor = static_cast<uint8_t>(tag >> 3U);
   const uint8_t cnt = static_cast<uint8_t>((tag >> 1U) & 0x03U);

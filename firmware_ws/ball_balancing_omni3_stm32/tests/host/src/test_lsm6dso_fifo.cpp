@@ -105,6 +105,15 @@ void lsm6dso_fifo_tests() {
     w[0] ^= 1U;  // parity を奇数へ壊す
     CHECK_TRUE(!d.push_word(w, &s));
     CHECK_TRUE(d.get_stats().tag_error == 1);
+    // parity 不一致は非致命: 同一 slot の残りが揃えば復号し TAG_ERROR
+    // を付ける。
+    make_motion_word(w, lsm6dso_fifo::TAG_ACCEL_NC, 0, 7, 8, 9);
+    CHECK_TRUE(!d.push_word(w, &s));
+    make_timestamp_word(w, 0, 480);
+    CHECK_TRUE(d.push_word(w, &s));
+    CHECK_TRUE(s.accel_lsb[0] == 7 && s.accel_lsb[2] == 9);
+    CHECK_TRUE((s.flags & lsm6dso_fifo::FLAG_TAG_ERROR) != 0);
+    CHECK_TRUE(d.get_stats().tag_error == 1);
   }
   {
     lsm6dso_fifo::decoder d;

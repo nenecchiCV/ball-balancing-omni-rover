@@ -118,7 +118,13 @@ void lsm6dso::push_fifo_sample(fifo_sample& s) {
     s.flags |= lsm6dso_fifo::FLAG_QUEUE_DROP;
     queue_drop_pending_ = false;
   }
+  const uint32_t now_ms = k_uptime_get_32();
   const unsigned int key = irq_lock();
+  // 最新値はリングの空き状況にかかわらず更新する。read() のみを使う
+  // 呼出し側（オンボードテスト等）がリングを消費しなくても固着しない。
+  latest_ = s;
+  latest_uptime_ms_ = now_ms;
+  latest_valid_ = true;
   const uint32_t used = queue_write_ - queue_read_;
   if (used >= QUEUE_CAPACITY) {
     ++queue_dropped_count_;
@@ -128,8 +134,6 @@ void lsm6dso::push_fifo_sample(fifo_sample& s) {
   }
   queue_[queue_write_ % QUEUE_CAPACITY] = s;
   ++queue_write_;
-  latest_ = s;
-  latest_valid_ = true;
   irq_unlock(key);
 }
 
@@ -178,11 +182,15 @@ lsm6dso::sample lsm6dso::convert_latest(const fifo_sample& s) {
 lsm6dso::sample lsm6dso::read() {
   fifo_sample s{};
   bool valid = false;
+  uint32_t stamp_ms = 0;
   const unsigned int key = irq_lock();
   s = latest_;
   valid = latest_valid_;
+  stamp_ms = latest_uptime_ms_;
   irq_unlock(key);
-  if (!valid) return sample{};
+  if (!valid || k_uptime_get_32() - stamp_ms > LATEST_STALE_MS) {
+    return sample{};
+  }
   return convert_latest(s);
 }
 
