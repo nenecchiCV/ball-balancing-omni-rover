@@ -34,7 +34,7 @@ constexpr uint8_t FIFO_STATUS2_OVR_LATCHED = 0x08;
 constexpr uint8_t CTRL1_XL_LPF2_XL_EN = 0x02;
 constexpr uint8_t CTRL4_C_LPF1_SEL_G = 0x02;
 constexpr uint8_t CTRL6_C_FTYPE_MASK = 0x07;
-constexpr uint8_t CTRL6_C_FTYPE_49HZ = 0x05;
+constexpr uint8_t CTRL6_C_FTYPE_97HZ = 0x04;
 constexpr uint8_t CTRL8_XL_HPCF_XL_MASK = 0xE0;
 constexpr uint8_t CTRL8_XL_HPCF_XL_ODR45 = 0x60;
 // LPF2（fc ≒ 18.5 Hz）の整定時間 4τ 強。フィルタ有効化から FIFO 流開始
@@ -93,9 +93,11 @@ bool lsm6dso::configure_fifo() {
   if (!write_reg(REG_TIMESTAMP2, TIMESTAMP_RESET_VALUE)) return false;
   if (!modify_reg(REG_CTRL10_C, CTRL10_TIMESTAMP_EN, 0)) return false;
   // 内蔵 LPF を FIFO batch 開始前に有効化し、整定待機後に FIFO を開始する
-  // （#21）。
-  if (!configure_filters()) return false;
-  k_msleep(FILTER_SETTLE_MS);
+  //（#21）。振動計測用途では enable_builtin_filters=false で無効化できる。
+  if (enable_filters_) {
+    if (!configure_filters()) return false;
+    k_msleep(FILTER_SETTLE_MS);
+  }
   // accel/gyro とも 833 Hz batch。continuous mode 投入前に bypass で FIFO を
   // クリアし、timestamp は各 slot（decimation=1）へ記録する。
   if (!write_reg(REG_FIFO_CTRL3, FIFO_CTRL3_BDR_833_BOTH)) return false;
@@ -106,7 +108,9 @@ bool lsm6dso::configure_fifo() {
 
 bool lsm6dso::configure_filters() {
   // accel: LPF2_XL_EN=1・HPCF_XL=ODR/45（ODR 833 Hz 時 ≒18.5 Hz）。
-  // gyro: LPF1_SEL_G=1・FTYPE=101（ODR 833 Hz 時 ≒49.4 Hz）。
+  // gyro: LPF1_SEL_G=1・FTYPE=100（ODR 833 Hz 時 ≒96.6 Hz）。
+  // gyro のカットオフは閉ループ回帰（rev2 hold/stepX、G-02）で 49.4 Hz
+  // （FTYPE=101）が性能を悪化させたため、回帰合格を確認した 96.6 Hz とした。
   // 書込み後に設定ビットを読み戻して検証する。
   if (!modify_reg(REG_CTRL8_XL, CTRL8_XL_HPCF_XL_ODR45,
                   CTRL8_XL_HPCF_XL_MASK)) {
@@ -114,7 +118,7 @@ bool lsm6dso::configure_filters() {
   }
   if (!modify_reg(REG_CTRL1_XL, CTRL1_XL_LPF2_XL_EN, 0)) return false;
   if (!modify_reg(REG_CTRL4_C, CTRL4_C_LPF1_SEL_G, 0)) return false;
-  if (!modify_reg(REG_CTRL6_C, CTRL6_C_FTYPE_49HZ, CTRL6_C_FTYPE_MASK)) {
+  if (!modify_reg(REG_CTRL6_C, CTRL6_C_FTYPE_97HZ, CTRL6_C_FTYPE_MASK)) {
     return false;
   }
   uint8_t v8 = 0;
@@ -128,7 +132,7 @@ bool lsm6dso::configure_filters() {
   return ((v8 & CTRL8_XL_HPCF_XL_MASK) == CTRL8_XL_HPCF_XL_ODR45) &&
          ((v1 & CTRL1_XL_LPF2_XL_EN) == CTRL1_XL_LPF2_XL_EN) &&
          ((v4 & CTRL4_C_LPF1_SEL_G) == CTRL4_C_LPF1_SEL_G) &&
-         ((v6 & CTRL6_C_FTYPE_MASK) == CTRL6_C_FTYPE_49HZ);
+         ((v6 & CTRL6_C_FTYPE_MASK) == CTRL6_C_FTYPE_97HZ);
 }
 
 bool lsm6dso::init(const config& cfg) {
@@ -136,6 +140,7 @@ bool lsm6dso::init(const config& cfg) {
   i2c_ = cfg.i2c;
   accel_axis_map_ = cfg.accel_axis_map;
   gyro_axis_map_ = cfg.gyro_axis_map;
+  enable_filters_ = cfg.enable_builtin_filters;
   latest_valid_ = false;
   queue_drop_pending_ = false;
   i2c_error_count_ = 0;
