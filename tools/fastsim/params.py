@@ -297,10 +297,16 @@ imu = dict(
     acquisitionMode="polling",
     fifoDecimationTaps=0,
     decimationCoefficients=np.zeros(0),
-    accelLowPassEnabled=False,
-    gyroLowPassEnabled=False,
-    accelLowPassCutoffHz=100.0,
-    gyroLowPassCutoffHz=100.0,
+    # Mirror the on-chip LSM6DSO filters enabled by firmware (#21):
+    # accel LPF2 at ODR/20 (~41.7 Hz), gyro LPF1 at FTYPE=100 (~96.6 Hz).
+    # Cutoffs raised after closed-loop regression failed G-02 at
+    # ODR/45 accel (~18.5 Hz) and FTYPE=101 gyro (~49.4 Hz).  Internal
+    # transfer functions are not published; each stage is modeled as a
+    # first-order equivalent.
+    accelLowPassEnabled=True,
+    gyroLowPassEnabled=True,
+    accelLowPassCutoffHz=833.0/20.0,
+    gyroLowPassCutoffHz=96.6,
     lowPassOrder=1,
     gyroNoiseDensity=3.8e-3*np.pi/180,
     accelNoiseDensity=75e-6*G,

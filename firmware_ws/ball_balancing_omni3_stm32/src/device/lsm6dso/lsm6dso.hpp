@@ -26,6 +26,9 @@ class lsm6dso {
         {{1.0F, 0.0F, 0.0F}, {0.0F, 1.0F, 0.0F}, {0.0F, 0.0F, 1.0F}}};
     mat33 gyro_axis_map = {
         {{1.0F, 0.0F, 0.0F}, {0.0F, 1.0F, 0.0F}, {0.0F, 0.0F, 1.0F}}};
+    // 内蔵 LPF（#21）を有効化する。false でプリフィルタ波形の計測用に
+    // フィルタ設定をスキップする（lsm6dso.md「内蔵フィルタ」参照）。
+    bool enable_builtin_filters = true;
   };
 
   using sample = imu_sample;
@@ -66,6 +69,7 @@ class lsm6dso {
   static bool read_regs(uint8_t reg, uint8_t* data, uint16_t len);
   static bool modify_reg(uint8_t reg, uint8_t set_mask, uint8_t clear_mask);
   static bool configure_fifo();
+  static bool configure_filters();
   static void push_fifo_sample(fifo_sample& s);
 
   static inline const struct device* dev_ = nullptr;
@@ -83,6 +87,7 @@ class lsm6dso {
   static inline volatile bool queue_drop_pending_ = false;
   static inline volatile uint32_t i2c_error_count_ = 0;
   static inline volatile uint32_t queue_dropped_count_ = 0;
+  static inline bool enable_filters_ = true;
   static inline bool started_ = false;
 };
 

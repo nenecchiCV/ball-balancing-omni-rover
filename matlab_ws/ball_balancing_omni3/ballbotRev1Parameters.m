@@ -757,10 +757,16 @@ p.imu.multiRateEnabled = true;
 p.imu.acquisitionMode = 'polling';        % 'polling' | 'fifoDecimate'
 p.imu.fifoDecimationTaps = 0;             % 0 = all new FIFO samples
 p.imu.decimationCoefficients = [];        % optional oldest->newest FIR
-p.imu.accelLowPassEnabled = false;
-p.imu.gyroLowPassEnabled = false;
-p.imu.accelLowPassCutoffHz = 100;
-p.imu.gyroLowPassCutoffHz = 100;
+% On-chip LSM6DSO filters enabled by firmware (#21): accel LPF2 at
+% ODR/20 (~41.7 Hz) and gyro LPF1 at FTYPE=100 (~96.6 Hz).  Cutoffs were
+% raised after closed-loop regression showed G-02 failures / constant
+% drift at ODR/45 accel (~18.5 Hz) and FTYPE=101 gyro (~49.4 Hz).
+% The internal transfer functions are not published, so each stage is
+% modeled as a first-order equivalent (lowPassOrder = 1).
+p.imu.accelLowPassEnabled = true;
+p.imu.gyroLowPassEnabled = true;
+p.imu.accelLowPassCutoffHz = 833/20;
+p.imu.gyroLowPassCutoffHz = 96.6;
 p.imu.lowPassOrder = 1;
 p.imu.gyroNoiseDensity = 3.8e-3*pi/180;          % rad/s/sqrt(Hz)
 p.imu.accelNoiseDensity = 75e-6*p.gravity;       % m/s^2/sqrt(Hz)
