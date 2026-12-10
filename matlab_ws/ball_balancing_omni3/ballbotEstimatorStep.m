@@ -91,9 +91,16 @@ end
 windowCount = min(windowCount + 1, windowCapacity);
 qualificationWindowSamples = max(1, round( ...
     p.estimator.qualificationWindowTime/dt));
+% A window longer than the ring buffer would never become ready and would
+% silently disable stillness, qualification, and bias learning (e.g. a
+% faster sampleTime passed to ballbotParameters).  Fail loudly instead.
+if qualificationWindowSamples > windowCapacity
+    error('ballbot:EstimatorStep:WindowTooLong', ...
+        'qualificationWindowTime exceeds the estimator window capacity.');
+end
 [windowReady, windowGyroStd, windowAccelNormStd, ...
-    windowWheelNetDisplacement, windowAccelMean, windowAccelVariance, ...
-    windowAccelNormMean, windowWheelZero] = ...
+    windowWheelNetDisplacement, ~, ~, ...
+    windowAccelNormMean, windowWheelZero, windowGyroMean] = ...
     estimatorWindowStatistics(windowAccel, windowGyro, ...
     windowAccelNormHistory, windowWheel, latestIndex, windowCount, ...
     qualificationWindowSamples, windowCapacity, dt);
@@ -121,18 +128,27 @@ if ekfEnabled && ~ekfSeeded
         p.estimator.initialSeedWindowTime/dt));
     seedMaxSamples = max(seedWindowSamples, round( ...
         p.estimator.initialSeedMaxTime/dt));
-    [seedReady, ~, ~, ~, seedAccelMean, seedAccelVariance, ~, ~] = ...
+    if seedMaxSamples > windowCapacity
+        error('ballbot:EstimatorStep:SeedWindowTooLong', ...
+            'initialSeedMaxTime exceeds the estimator window capacity.');
+    end
+    [seedReady, ~, ~, ~, seedAccelMean, seedAccelVariance] = ...
         estimatorWindowStatistics(windowAccel, windowGyro, ...
         windowAccelNormHistory, windowWheel, latestIndex, windowCount, ...
         seedWindowSamples, windowCapacity, dt);
     seedTimedOut = windowCount >= seedMaxSamples;
-    seedVarianceLow = seedAccelVariance <= ...
+    seedVarianceLow = seedReady && seedAccelVariance <= ...
         p.estimator.initialSeedVarianceThreshold;
-    if (seedReady && seedVarianceLow) || seedTimedOut
-        if seedReady
-            seedMean = seedAccelMean;
-        else
-            seedMean = mean(windowAccel(1:windowCount, :), 1).';
+    if seedVarianceLow || seedTimedOut
+        seedMean = seedAccelMean;
+        if ~seedVarianceLow
+            % Timed out under sustained vibration: average over the whole
+            % extended window so that one burst inside the last short
+            % window does not set the attitude.
+            [~, ~, ~, ~, seedMean] = estimatorWindowStatistics( ...
+                windowAccel, windowGyro, windowAccelNormHistory, ...
+                windowWheel, latestIndex, windowCount, seedMaxSamples, ...
+                windowCapacity, dt);
         end
         if norm(seedMean) > eps
             measuredUpBody = seedMean/norm(seedMean);
@@ -143,7 +159,7 @@ if ekfEnabled && ~ekfSeeded
             quaternion = eulerToQuaternion(seedRoll, seedPitch, eulerNow(3));
         end
         tiltStd = p.estimator.ekf.initTiltStd;
-        if ~(seedReady && seedVarianceLow)
+        if ~seedVarianceLow
             tiltStd = tiltStd* ...
                 p.estimator.initialSeedHighVarianceTiltScale;
         end
@@ -574,8 +590,16 @@ accelNormStdLow = windowReady && windowAccelNormStd <= thresholdScale* ...
 accelNormMeanLow = windowReady && ...
     abs(windowAccelNormMean - p.gravity) <= thresholdScale* ...
         p.estimator.biasAccelNormThreshold;
+% Mean-removed std cannot see a steady rotation (e.g. the assembly being
+% turned by hand in STANDBY without wheel motion).  Keep the yaw-rate
+% consistency gate on the window MEAN relative to the current bias, so
+% vibration still averages out but a constant yaw rate beyond the bias
+% range is never learned as bias.
+yawMeanLow = windowReady && ...
+    abs(windowGyroMean(3) - gyroBiasZPrevious) <= thresholdScale* ...
+        p.estimator.biasYawRateThreshold;
 qualificationCandidate = wheelNetLow && gyroStdLow && accelNormStdLow && ...
-    accelNormMeanLow;
+    accelNormMeanLow && yawMeanLow;
 
 if qualificationCandidate
     if qualificationTimePrevious == 0
@@ -661,7 +685,8 @@ euler = [roll; pitch; yaw];
 end
 
 function [ready, gyroStd, accelNormStd, wheelNetDisplacement, accelMean, ...
-    accelVariance, accelNormMean, wheelZero] = estimatorWindowStatistics(windowAccel, windowGyro, ...
+    accelVariance, accelNormMean, wheelZero, gyroMean] = ...
+    estimatorWindowStatistics(windowAccel, windowGyro, ...
     windowAccelNormHistory, windowWheel, latestIndex, sampleCount, ...
     windowSamples, capacity, dt)
 %ESTIMATORWINDOWSTATISTICS Statistics over the newest circular samples.
@@ -673,6 +698,7 @@ accelMean = zeros(3, 1);
 accelVariance = inf;
 accelNormMean = inf;
 wheelZero = false;
+gyroMean = inf(3, 1);
 if ~ready
     return;
 end
@@ -683,6 +709,7 @@ accelWindow = windowAccel(indices, :);
 accelNormWindow = windowAccelNormHistory(indices);
 wheelWindow = windowWheel(indices, :);
 gyroStd = sqrt(sum(var(gyroWindow, 0, 1)));
+gyroMean = mean(gyroWindow, 1).';
 accelNormStd = std(accelNormWindow, 0, 1);
 accelNormMean = mean(accelNormWindow);
 wheelNetDisplacement = sum(wheelWindow, 1)*dt;

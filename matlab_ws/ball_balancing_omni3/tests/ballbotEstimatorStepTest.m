@@ -224,6 +224,31 @@ classdef ballbotEstimatorStepTest < matlab.unittest.TestCase
                 AbsTol=1.0e-12);
         end
 
+        function testSteadyYawRotationPreventsQualification(testCase)
+            p = ballbotParameters;
+            state = ballbotEstimatorInitialState;
+            % A constant yaw rate has zero mean-removed std, so only the
+            % window-mean gate can stop it from being learned as bias.
+            imu = ballbotEstimatorStepTest.stationaryImu(p, 0.12);
+
+            state = ballbotEstimatorStepTest.runSamples( ...
+                state, imu, zeros(3, 1), p, 1000);
+
+            testCase.verifyEqual(state(14), 0, AbsTol=1.0e-12);
+            testCase.verifyEqual(state(13), 0, AbsTol=1.0e-12);
+        end
+
+        function testWindowLongerThanCapacityErrors(testCase)
+            p = ballbotParameters;
+            p.estimator.qualificationWindowTime = 2.0;
+            state = ballbotEstimatorInitialState;
+            imu = ballbotEstimatorStepTest.stationaryImu(p, 0);
+
+            testCase.verifyError(@() ballbotEstimatorStep( ...
+                state, imu, zeros(3, 1), p), ...
+                'ballbot:EstimatorStep:WindowTooLong');
+        end
+
         function testVibrationStatisticsPreventQualification(testCase)
             p = ballbotParameters;
             state = ballbotEstimatorInitialState;
