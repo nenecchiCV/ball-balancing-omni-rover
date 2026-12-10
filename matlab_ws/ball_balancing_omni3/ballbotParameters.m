@@ -308,6 +308,14 @@ p.rover.mass = p.rover.bodyMass + 3*(p.motor.mass + p.wheel.mass);
 p.rover.centerAboveBall = (p.rover.bodyComAboveBall*p.rover.bodyMass + ...
     3*(p.motor.mass*motorComAboveBall + ...
     p.wheel.mass*wheelComAboveBall))/p.rover.mass;
+% IMU lever arm above the ball centre [m].  This is a sensor mounting
+% dimension, independent of the rover mass-centre/chassis-frame reference
+% above.  The shield layout places the LSM6DSO sensing element at
+% 0.158 m above ball centre; using the smaller mass-geometry reference
+% under-predicts angular-acceleration sway at the IMU by ~10-30% as the
+% mass model evolves.  Keep this as a mechanical constant until the CAD
+% assembly exports a different measured sensor height.
+p.rover.imuAboveBall = 0.158;
 p.rover.chassisRadius = 0.080;
 p.rover.chassisHeight = 0.030;
 p.rover.initialPositionWorld = [0; 0; ...
@@ -511,6 +519,34 @@ p.estimator.biasTimeConstant = 1.0;
 p.estimator.biasMaximum = 0.10;
 p.estimator.biasMaximumUpdatePerSample = 1.0e-4;
 
+% Window-statistic stillness/qualification test (#24).  Raw per-sample
+% gyro magnitude is not a valid stillness witness on the LSM6DSO: the
+% datasheet zero-rate offset alone can exceed the old 0.02 rad/s gate.
+% A 0.5 s window is long enough for walking vibration (1.5-2.5 Hz) to
+% cancel in the mean while short enough for the 30 s E1 startup budget.
+% Wheel stillness uses net encoder displacement over the same window,
+% because the encoders measure wheel/ball relative motion and are not
+% directly excited by floor vibration.  Strictly zero displacement is
+% demanded within half a count of quantization.
+p.estimator.qualificationWindowTime = 0.50;        % s
+p.estimator.qualificationGyroStdThreshold = 0.040; % rad/s RSS std
+p.estimator.qualificationAccelNormStdThreshold = 0.50; % m/s^2
+p.estimator.qualificationWheelNetDisplacement = ...
+    0.5*p.encoder.quantization;                    % rad
+% Initial attitude seed uses a windowed specific-force average instead
+% of one noisy sample.  A low-variance window seeds with nominal
+% covariance; sustained high variance extends the window up to
+% initialSeedMaxTime and then seeds with inflated covariance, avoiding
+% deadlock while preventing one impulse from becoming the attitude.
+% The full-plant Simulink benchmark starts in OPERATING with the state
+% already representing the converged STANDBY estimate, so the in-step
+% seed path is disabled there.  Startup/standby tests enable it explicitly.
+p.estimator.initialSeedEnabled = false;
+p.estimator.initialSeedWindowTime = 0.30;          % s
+p.estimator.initialSeedMaxTime = 1.00;             % s
+p.estimator.initialSeedVarianceThreshold = 0.050;  % (m/s^2)^2 RSS
+p.estimator.initialSeedHighVarianceTiltScale = 3.0;
+
 % Attitude EKF (error-state, 5 dof: small-angle delta-theta + roll/pitch
 % gyro bias).  The yaw gyro bias is unobservable without a heading
 % sensor and stays on the qualified-stillness learner above.  The
@@ -538,7 +574,13 @@ p.estimator.ekf.biasRandomWalk = 2.0e-4;               % rad/s/sqrt(s)
 % accel noise, contact jitter, and the relPos wobble the gravity
 % model ignores.  At standstill only noise + mount misalignment.
 p.estimator.ekf.modelSigmaMove = 0.15;                 % m/s^2
-p.estimator.ekf.modelSigmaStatic = 0.05;               % m/s^2
+% Static model sigma raised from 0.05 to 0.30 m/s^2 (#23).  Together
+% with the reduced covariance floor below, this lowers the accel
+% correction from a high-bandwidth vibration injection path to the
+% slow drift-correction role of the gravity reference.  The value is
+% deliberately conservative: gain scheduling is handled by the adaptive
+% vibration term below instead of by a permanently high fixed gain.
+p.estimator.ekf.modelSigmaStatic = 0.30;               % m/s^2
 % Ball-velocity derivative low-pass: raw encoder flicker
 % differentiates hot (~+-20 m/s^2 raw); 0.25 s leaves ~+-0.1 residue.
 p.estimator.ekf.accelFilterTimeConstant = 0.25;        % s
@@ -595,12 +637,31 @@ p.estimator.ekf.useLegacyCorrection = 0;               % 0/1
 % estimate).  1.5 m/s^2 ~ 0.15 rad is beyond any plausible one-sample
 % attitude error; larger means sensor fault or a slipping/airborne
 % contact the still-reading encoders cannot see.
-p.estimator.ekf.residualGate = 1.50;                   % m/s^2
-% Attitude-covariance floor [rad^2]: keeps the Kalman gain alive --
-% without it P collapses to the gyro-noise floor within ~1 s and the
-% estimate lags real tilt excursions.  (5 mrad)^2 ~ gain bandwidth
-% ~0.1 s at the static R.
-p.estimator.ekf.tiltVarFloor = (5.0e-3)^2;             % rad^2
+p.estimator.ekf.residualGate = 1.50;                   % legacy fault scale
+% Chi-square gate on the Mahalanobis innovation distance.  For a 3-axis
+% accelerometer measurement, 16.266 is the chi-square 99.9% quantile;
+% Huber down-weighting starts earlier at huberGamma so the hard gate is
+% a fault/shock rejector rather than a discontinuity in normal updates.
+p.estimator.ekf.mahalanobisGate = 16.266;              % chi-square df=3
+p.estimator.ekf.huberGamma = 2.75;                     % normalized innovation
+% Vibration-adaptive measurement noise.  vibrationLevel is the low-passed
+% squared specific-force norm deviation (m/s^2)^2; it is attitude
+% independent because the norm is invariant under rotation.  R_eff is
+% bounded both for numerical stability and to keep a minimum drift
+% correction channel alive in quiet conditions.
+p.estimator.ekf.vibrationNormTimeConstant = 0.50;      % s
+p.estimator.ekf.adaptiveRGain = 1.0;
+p.estimator.ekf.adaptiveRMaxMultiplier = 20.0;
+p.estimator.ekf.gateRejectionRateTimeConstant = 1.0;   % s
+% Attitude-covariance floor [rad^2].  The former (5 mrad)^2 floor made
+% the old covariance comment inconsistent by roughly an order of
+% magnitude: at R=(0.05 m/s^2)^2 it produced a per-sample correction of
+% tens of percent (sub-10 ms effective response), not the documented
+% ~0.1 s.  Re-evaluation for #23 keeps only a small numerical/uncertainty
+% floor.  Gyro-rate noise and the bias random walk supply the covariance
+% needed to track real motion; re-tilts that exceed that model are
+% handled by adaptive R and Huber instead of a permanently high gain.
+p.estimator.ekf.tiltVarFloor = (0.5e-3)^2;             % rad^2
 p.estimator.ekf.initTiltStd = 0.05;    % rad, startup alignment
 p.estimator.ekf.initBiasStd = 0.02;    % rad/s, LSM6DSO zero-rate +-1 dps
 

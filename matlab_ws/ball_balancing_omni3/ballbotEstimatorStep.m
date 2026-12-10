@@ -6,7 +6,13 @@ function [nextState, estimate, diagnostics] = ballbotEstimatorStep( ...
 % Estimate: [roll; pitch; yaw; p; q; r; vx_W; vy_W; omegaBall_W(3);
 %            roverMinusBall_B_xy(2)].
 % Diagnostics: [acceleration_W(3); updatedGyroBiasZ; biasLearningEnabled;
-%               updatedQualificationTime].
+%               updatedQualificationTime; vibrationLevel;
+%               measurementNoiseMultiplier; gateRejectionRate;
+%               windowStillnessQualified].
+% vibrationLevel is LPF((|f|-g)^2) in (m/s^2)^2, R multiplier is
+% R_eff/R0 before Huber weighting, and gateRejectionRate is the low-passed
+% fraction of admissible updates rejected by the Mahalanobis gate.  These
+% definitions are fixed for the later runtime-monitor work in #29.
 
 dt = p.estimator.sampleTime;
 quaternion = previousState(1:4);
@@ -24,16 +30,37 @@ gyroBodyRaw = imu(4:6);
 % Roll/pitch gyro bias is observable through the accelerometer and is
 % estimated online; the YAW gyro bias stays on the qualified-stillness
 % learner below (no heading reference makes it unobservable here).
-persistent ekfCovariance ekfBiasXY ekfAccelWorld prevBallVelocityWorld
+persistent ekfCovariance ekfBiasXY ekfSeeded
+persistent windowAccel windowGyro windowAccelNormHistory windowWheel
+persistent windowIndex windowCount
+windowCapacity = 256;
+if isempty(windowIndex)
+    windowAccel = zeros(windowCapacity, 3);
+    windowGyro = zeros(windowCapacity, 3);
+    windowAccelNormHistory = zeros(windowCapacity, 1);
+    windowWheel = zeros(windowCapacity, 3);
+    windowIndex = 1;
+    windowCount = 0;
+end
 ekfEnabled = isfield(p.estimator, "ekf") && ...
     isfield(p.estimator.ekf, "enabled") && p.estimator.ekf.enabled;
 if ekfEnabled && isempty(ekfCovariance)
     ekfBiasXY = zeros(2, 1);
-    ekfAccelWorld = zeros(3, 1);
-    prevBallVelocityWorld = zeros(3, 1);
-    ekfCovariance = diag([ ...
-        repmat(p.estimator.ekf.initTiltStd^2, 1, 3), ...
-        repmat(p.estimator.ekf.initBiasStd^2, 1, 2)]);
+    % Keep P at zero until the windowed initial seed is adopted.  This
+    % prevents the gravity correction from acting on one noisy first
+    % sample, while preserving the usual immediate initialization when
+    % seeded below.
+    seedOnStartup = isfield(p.estimator, "initialSeedEnabled") && ...
+        p.estimator.initialSeedEnabled;
+    if seedOnStartup
+        ekfCovariance = zeros(5);
+        ekfSeeded = false;
+    else
+        ekfCovariance = diag([ ...
+            repmat(p.estimator.ekf.initTiltStd^2, 1, 3), ...
+            repmat(p.estimator.ekf.initBiasStd^2, 1, 2)]);
+        ekfSeeded = true;
+    end
 end
 if ekfEnabled
     gyroBody = gyroBodyRaw - [ekfBiasXY*p.estimator.ekf.biasEnabled; ...
@@ -43,13 +70,106 @@ else
 end
 
 accelerationNorm = norm(specificForceBody);
-% Stillness witness: wheels at rest and gyro quiescent means the
-% chassis is genuinely parked, so gravity really is the only specific
-% force.  Shared by the legacy gated correction, the EKF measurement
-% noise selection, and the bias learner below.
-quasiStatic = max(abs(wheelRate)) <= p.estimator.biasWheelRateThreshold && ...
-    hypot(gyroBody(1), gyroBody(2)) <= p.estimator.biasRollPitchRateThreshold && ...
-    abs(gyroBody(3)) <= p.estimator.biasYawRateThreshold;
+
+% Sliding-window statistics shared by the stillness witness, initial
+% seed quality check, and low-motion qualification.  Per-sample gyro
+% magnitude is intentionally not used: LSM6DSO zero-rate offset alone
+% can approach the old 0.02 rad/s gate.  Mean-removed gyro standard
+% deviation measures vibration independent of a constant bias, while net
+% wheel displacement over the window uses the encoder channel that is
+% insensitive to common floor motion.  The fixed-capacity ring buffer is
+% code-generation friendly and covers up to 1.28 s at 200 Hz.
+windowAccel(windowIndex, :) = specificForceBody.';
+windowGyro(windowIndex, :) = gyroBodyRaw.';
+windowAccelNormHistory(windowIndex) = accelerationNorm;
+windowWheel(windowIndex, :) = wheelRate.';
+latestIndex = windowIndex;
+windowIndex = windowIndex + 1;
+if windowIndex > windowCapacity
+    windowIndex = 1;
+end
+windowCount = min(windowCount + 1, windowCapacity);
+qualificationWindowSamples = max(1, round( ...
+    p.estimator.qualificationWindowTime/dt));
+% A window longer than the ring buffer would never become ready and would
+% silently disable stillness, qualification, and bias learning (e.g. a
+% faster sampleTime passed to ballbotParameters).  Fail loudly instead.
+if qualificationWindowSamples > windowCapacity
+    error('ballbot:EstimatorStep:WindowTooLong', ...
+        'qualificationWindowTime exceeds the estimator window capacity.');
+end
+[windowReady, windowGyroStd, windowAccelNormStd, ...
+    windowWheelNetDisplacement, ~, ~, ...
+    windowAccelNormMean, windowWheelZero, windowGyroMean] = ...
+    estimatorWindowStatistics(windowAccel, windowGyro, ...
+    windowAccelNormHistory, windowWheel, latestIndex, windowCount, ...
+    qualificationWindowSamples, windowCapacity, dt);
+windowWheelQuiet = windowReady && ...
+    max(abs(windowWheelNetDisplacement)) <= ...
+        p.estimator.qualificationWheelNetDisplacement;
+windowGyroQuiet = windowReady && ...
+    windowGyroStd <= p.estimator.qualificationGyroStdThreshold;
+windowAccelQuiet = windowReady && ...
+    windowAccelNormStd <= p.estimator.qualificationAccelNormStdThreshold;
+% Stillness witness: no net encoder displacement and low mean-removed
+% inertial vibration over the full window.  Shared by the legacy gated
+% correction, EKF measurement-noise selection, and bias learner below.
+quasiStatic = windowWheelQuiet && windowGyroQuiet && windowAccelQuiet;
+
+% Initial attitude seed (#24): average specific force over a short window
+% and adopt it only after checking the variance.  Under vibration the
+% window is extended up to initialSeedMaxTime; if it never becomes quiet
+% the mean is still adopted but covariance is inflated, matching the
+% intended low-confidence start instead of discarding all prior attitude
+% information or trusting one impulse.  The current quaternion supplies
+% only yaw; roll/pitch come from the accelerometer mean.
+if ekfEnabled && ~ekfSeeded
+    seedWindowSamples = max(1, round( ...
+        p.estimator.initialSeedWindowTime/dt));
+    seedMaxSamples = max(seedWindowSamples, round( ...
+        p.estimator.initialSeedMaxTime/dt));
+    if seedMaxSamples > windowCapacity
+        error('ballbot:EstimatorStep:SeedWindowTooLong', ...
+            'initialSeedMaxTime exceeds the estimator window capacity.');
+    end
+    [seedReady, ~, ~, ~, seedAccelMean, seedAccelVariance] = ...
+        estimatorWindowStatistics(windowAccel, windowGyro, ...
+        windowAccelNormHistory, windowWheel, latestIndex, windowCount, ...
+        seedWindowSamples, windowCapacity, dt);
+    seedTimedOut = windowCount >= seedMaxSamples;
+    seedVarianceLow = seedReady && seedAccelVariance <= ...
+        p.estimator.initialSeedVarianceThreshold;
+    if seedVarianceLow || seedTimedOut
+        seedMean = seedAccelMean;
+        if ~seedVarianceLow
+            % Timed out under sustained vibration: average over the whole
+            % extended window so that one burst inside the last short
+            % window does not set the attitude.
+            [~, ~, ~, ~, seedMean] = estimatorWindowStatistics( ...
+                windowAccel, windowGyro, windowAccelNormHistory, ...
+                windowWheel, latestIndex, windowCount, seedMaxSamples, ...
+                windowCapacity, dt);
+        end
+        if norm(seedMean) > eps
+            measuredUpBody = seedMean/norm(seedMean);
+            seedRoll = atan2(measuredUpBody(2), measuredUpBody(3));
+            seedPitch = atan2(-measuredUpBody(1), ...
+                hypot(measuredUpBody(2), measuredUpBody(3)));
+            eulerNow = rotationToEuler(quaternionToRotation(quaternion));
+            quaternion = eulerToQuaternion(seedRoll, seedPitch, eulerNow(3));
+        end
+        tiltStd = p.estimator.ekf.initTiltStd;
+        if ~seedVarianceLow
+            tiltStd = tiltStd* ...
+                p.estimator.initialSeedHighVarianceTiltScale;
+        end
+        ekfCovariance = diag([ ...
+            repmat(tiltStd^2, 1, 3), ...
+            repmat(p.estimator.ekf.initBiasStd^2, 1, 2)]);
+        ekfSeeded = true;
+    end
+end
+measurementNoiseMultiplier = 1;
 if ekfEnabled
     % EKF predict: gyro integration + covariance propagation.
     % Error dynamics dTheta' = -[w]x dTheta - dB, dB' = 0.
@@ -155,7 +275,7 @@ ballRateKinematic = (kinematicMatrix'*kinematicMatrix + ...
     regularization*eye(3))\(kinematicMatrix'*kinematicRightSide);
 assemblyStill = max(abs(filteredWheelRateForStill)) <= ...
     stillnessRateThreshold && ...
-    norm(gyroBody) <= p.estimator.ballRateStillGyroRate;
+    windowGyroStd <= p.estimator.ballRateStillGyroRate;
 % Hold-time gate shared with the stillness drain below: flag flicker at
 % the blind-band edge (~0.025 m/s creep) must NOT zero the rate solve --
 % that hides real ball motion from the controller (observed: payload
@@ -205,58 +325,16 @@ if ekfEnabled
         quaternion = integrateQuaternion(quaternion, correction, dt);
         rotationWorldFromBody = quaternionToRotation(quaternion);
     else
-    % Motion-model acceleration: the encoder-witnessed ball velocity is
-    % an independent physical channel (not derived from the estimated
-    % attitude), so its derivative predicts the rover's world
-    % acceleration: rover-ball relative motion is bounded to ~0.05 m/s
-    % while the contacts hold, making a_rover ~= a_ball + relPos wobble
-    % to first order.  This prediction is what lets the accelerometer
-    % correct attitude DURING motion: residual = f - R^T(a_pred - g)
-    % isolates gravity regardless of the acceleration state, removing
-    % the quasi-static gate the legacy correction needed.  The
-    % derivative rides on the already-low-passed ball rate and gets a
-    % second filter because encoder flicker differentiates hot.
-    % Motion model: chassis translational acceleration predicted from
-    % channels independent of the estimated attitude.
-    %   a_chassis ~ a_ball + R*d^2(relPos_body)/dt^2
-    % a_ball comes from the encoder-witnessed kinematic solve above;
-    % relPos (rover-minus-ball horizontal offset) is an estimator
-    % state.  The relative term is the piece every simpler model
-    % lacked: during balance slosh the light ball micro-rolls ~mm at
-    % ~1.5 Hz under the chassis, i.e. relPos_ddot reaches +-0.5-1
-    % m/s^2 while the chassis itself barely translates.  a_ball alone
-    % read that slosh as chassis accel and steered the estimate half
-    % a tilt wrong (measured: est ~true/2, loop self-excited past
-    % 0.15 rad); gating on it either leaked ramp-onset accel (ball
-    % lags the tip) or deadlocked (witnesses never quiet mid-wobble).
-    % relVel needs no differentiation: it is the already-filtered
-    % velocityWorld - ballVelocityWorld difference rotated to body.
-    accelTau = p.estimator.ekf.accelFilterTimeConstant;
-    ballAccelRaw = (ballVelocityWorld - prevBallVelocityWorld)/dt;
-    prevBallVelocityWorld = ballVelocityWorld;
-    accelWeight = dt/(accelTau + dt);
-    ekfAccelWorld = ekfAccelWorld + ...
-        accelWeight*(ballAccelRaw - ekfAccelWorld);
-    persistent ekfRelVelBody ekfRelAccBody
-    if isempty(ekfRelVelBody)
-        ekfRelVelBody = zeros(2, 1);
-        ekfRelAccBody = zeros(2, 1);
-    end
-    relVelBodyNow = rotationWorldFromBody(1:2, 1:2)'* ...
-        (velocityWorld(1:2) - ballVelocityWorld(1:2));
-    relAccRaw = (relVelBodyNow - ekfRelVelBody)/dt;
-    ekfRelVelBody = relVelBodyNow;
-    relAccWeight = dt/(p.estimator.ekf.relAccFilterTimeConstant + dt);
-    ekfRelAccBody = ekfRelAccBody + ...
-        relAccWeight*(relAccRaw(1:2) - ekfRelAccBody);
-    relAccWorld = rotationWorldFromBody*[ekfRelAccBody; 0];
-    % Rotation witness: at ramp onset the chassis tips before it
-    % translates, so translation-only predictions (a_ball + relAcc)
-    % read ~0 through exactly the window where the IMU feels
-    % z_lever*theta_ddot of sway accel.  The gyro-rate derivative
-    % reports the tip instantly and is independent of the attitude
-    % estimate; its absence let phantom-tilt residuals through at
-    % onset (measured: estP pulled negative while true pitch grew).
+    % Motion-model acceleration (#23): use only channels independent of
+    % the estimated attitude and accelerometer.  The previous relAcc term
+    % redifferentiated velocityWorld, which itself integrates the
+    % attitude-corrected accelerometer, so the prediction was partially
+    % self-referential.  Wheel angular acceleration is inverted through
+    % the planar wheel kinematics in body coordinates; the chassis-yaw
+    % component is removed before the least-squares inverse.  The IMU
+    % lever-arm sway uses the actual sensor mounting height rather than
+    % the mass-geometry reference.  The prediction remains an
+    % admissibility witness only and is not injected into the residual.
     persistent ekfGyroDotBody ekfPrevGyroBody
     if isempty(ekfGyroDotBody)
         ekfGyroDotBody = zeros(3, 1);
@@ -267,40 +345,41 @@ if ekfEnabled
     gyroDotWeight = dt/(p.estimator.ekf.gyroDotFilterTimeConstant + dt);
     ekfGyroDotBody = ekfGyroDotBody + gyroDotWeight*( ...
         gyroDotRaw - ekfGyroDotBody);
-    gyroDotWorld = rotationWorldFromBody*ekfGyroDotBody;
-    comSwayWorld = p.rover.centerAboveBall* ...
-        [gyroDotWorld(2); -gyroDotWorld(1); 0];
-    accelPrediction = ekfAccelWorld + relAccWorld + comSwayWorld;
-    % The prediction gates update admissibility only -- it is NOT
-    % injected into the residual.  Every injection variant (a_ball,
-    % a_ball+z*thetaddot, a_ball+relAcc) parasitically cancelled the
-    % true tilt signature or fed back through the bootstrapped
-    % relPos/velocity channels and destabilized the hold (measured:
-    % hold maxTilt 0.15-0.72 vs 0.006 gated-only).  Admissibility =
-    % provably inertial segment: wheels at rest, or predicted chassis
-    % accel ~0 (steady cruise), where specific force IS pure gravity
-    % and the residual is attitude error however large.
-    % Rate witness: every accel witness (a_ball, relAcc, z*thetaddot)
-    % is filtered and lags the onset by ~0.1-0.2 s; the raw gyro rate
-    % has no filter lag -- the instant the chassis tips the gate shuts.
-    % Wheel-slew witness: the motors drive the wheels hard the instant
-    % a ramp starts, before EITHER accel witness has filtered through
-    % (measured: ~0.02 rad of phantom tilt leaked into the estimate
-    % during that blind window and stayed, since the gate then shuts
-    % legitimately through the whole accel leg).  A lightly filtered
-    % wheel slew reacts within ~2 samples.
-    persistent ekfWheelSlew ekfPrevWheelRate
-    if isempty(ekfWheelSlew)
+
+    persistent ekfWheelAlpha ekfWheelSlew ekfPrevWheelRate
+    if isempty(ekfWheelAlpha)
+        ekfWheelAlpha = zeros(3, 1);
         ekfWheelSlew = 0;
         ekfPrevWheelRate = wheelRate;
     end
-    wheelSlewRaw = max(abs((wheelRate - ekfPrevWheelRate)/dt));
+    wheelAlphaRaw = (wheelRate - ekfPrevWheelRate)/dt;
+    wheelSlewRaw = max(abs(wheelAlphaRaw));
     ekfPrevWheelRate = wheelRate;
+    accelTau = p.estimator.ekf.accelFilterTimeConstant;
+    accelWeight = dt/(accelTau + dt);
+    ekfWheelAlpha = ekfWheelAlpha + accelWeight*( ...
+        wheelAlphaRaw - ekfWheelAlpha);
     slewWeight = dt/(p.estimator.ekf.wheelSlewFilterTimeConstant + dt);
     ekfWheelSlew = ekfWheelSlew + slewWeight*(wheelSlewRaw - ekfWheelSlew);
-    inertialNow = norm(accelPrediction) <= p.estimator.ekf.accelGate && ...
-        hypot(gyroBody(1), gyroBody(2)) <= ...
-            p.estimator.ekf.gyroRateGate && ...
+
+    rollingXY = geometry.rollingBody(1:2, :).';
+    yawWheelAlpha = (p.rover.chassisRadius/p.wheel.radiusEffective)* ...
+        ekfGyroDotBody(3)*ones(3, 1);
+    translationWheelAlpha = ekfWheelAlpha - yawWheelAlpha;
+    encoderAccelBodyXY = ...
+        -(p.wheel.radiusEffective/sin(p.wheel.contactLatitude))* ...
+        pinv(rollingXY)*translationWheelAlpha;
+    imuSwayBody = p.rover.imuAboveBall* ...
+        [ekfGyroDotBody(2); -ekfGyroDotBody(1); 0];
+    accelPredictionBody = [encoderAccelBodyXY; 0] + imuSwayBody;
+
+    % Translation acceleration, mean-removed window vibration, and fast
+    % wheel slew are independent witnesses.  The raw instantaneous gyro
+    % magnitude is deliberately absent: sensor zero-rate offset is not a
+    % motion signature.
+    inertialNow = norm(accelPredictionBody) <= p.estimator.ekf.accelGate && ...
+        windowReady && ...
+        windowGyroStd <= p.estimator.ekf.gyroRateGate && ...
         ekfWheelSlew <= p.estimator.ekf.wheelSlewGate;
     % Debounce on BOTH inertia witnesses: even instant witnesses admit
     % a ~0.2 s blind window at a ramp onset before the rate builds,
@@ -337,28 +416,69 @@ if ekfEnabled
         zeros(3, 2)];
     accelVar = (p.estimator.ekf.accelNoiseDensity* ...
         sqrt(1/(2*dt)))^2;
-    measurementNoise = (accelVar + modelVar)*eye(3);
+    baseMeasurementNoise = accelVar + modelVar;
+
+    % Vibration level is attitude independent because the vector norm is
+    % invariant under rotation.  It adapts R before any direction-dependent
+    % residual is interpreted as attitude error.
+    persistent vibrationNormLpf gateRejectionRateLpf
+    if isempty(vibrationNormLpf)
+        vibrationNormLpf = 0;
+        gateRejectionRateLpf = 0;
+    end
+    vibrationDeviation = (accelerationNorm - p.gravity)^2;
+    vibrationWeight = dt/(p.estimator.ekf.vibrationNormTimeConstant + dt);
+    vibrationNormLpf = vibrationNormLpf + vibrationWeight*( ...
+        vibrationDeviation - vibrationNormLpf);
+    adaptiveNoise = p.estimator.ekf.adaptiveRGain*vibrationNormLpf;
+    measurementNoiseScalar = baseMeasurementNoise + adaptiveNoise;
+    measurementNoiseScalar = min(measurementNoiseScalar, ...
+        baseMeasurementNoise*p.estimator.ekf.adaptiveRMaxMultiplier);
+    measurementNoiseMultiplier = measurementNoiseScalar/ ...
+        max(baseMeasurementNoise, eps);
+
+    measurementNoiseBaseMatrix = measurementNoiseScalar*eye(3);
+    innovationCovBase = measurementJacobian*ekfCovariance* ...
+        measurementJacobian' + measurementNoiseBaseMatrix;
+    mahalanobisSquared = residual'*(innovationCovBase\residual);
+    normalizedInnovation = sqrt(max(mahalanobisSquared, 0));
+
+    % Huber-type continuous weighting.  Inside gamma the measurement is
+    % unchanged; outside it the effective covariance is inflated in
+    % inverse proportion to the normalized innovation, avoiding the hard
+    % gain discontinuity of a norm gate while still bounding influence.
+    huberWeight = 1;
+    if normalizedInnovation > p.estimator.ekf.huberGamma
+        huberWeight = p.estimator.ekf.huberGamma/ ...
+            max(normalizedInnovation, eps);
+    end
+    measurementNoise = measurementNoiseBaseMatrix/max(huberWeight, eps);
     innovationCov = measurementJacobian*ekfCovariance* ...
         measurementJacobian' + measurementNoise;
-    % While the two-witness gate is open the chassis is provably
-    % inertial, so the residual is attitude error however large it
-    % is -- vetoing big residuals deadlocked the estimate (measured:
-    % once the lag passed ~0.03 rad the 0.3 m/s^2 veto rejected every
-    % update and the true tilt walked off to a fall while the estimate
-    % sat frozen).  The only remaining veto is the extreme bound that
-    % no plausible attitude error reaches: sensor fault, slipping or
-    % airborne contact under a still-reading encoder.
-    if updateAllowed && ...
-            norm(residual) <= p.estimator.ekf.residualGate
+
+    % Mahalanobis/chi-square gate: the distance is dimensionless and
+    % follows the adapted covariance, unlike the former fixed norm gate.
+    % 16.266 is the chi-square 99.9% quantile for three degrees of
+    % freedom, so normal vibration is down-weighted rather than rejected;
+    % only shocks/faults far outside the model are discarded.
+    updateAdmissible = mahalanobisSquared <= p.estimator.ekf.mahalanobisGate;
+    rejectedAdmissibleUpdate = updateAllowed && ~updateAdmissible;
+    if updateAllowed
+        rejectionWeight = dt/( ...
+            p.estimator.ekf.gateRejectionRateTimeConstant + dt);
+        gateRejectionRateLpf = gateRejectionRateLpf + rejectionWeight*( ...
+            double(rejectedAdmissibleUpdate) - gateRejectionRateLpf);
+    end
+
+    if updateAllowed && updateAdmissible && ekfSeeded
         kalmanGain = ekfCovariance*measurementJacobian'/ ...
             innovationCov;
         deltaState = kalmanGain*residual;
         % Per-update tilt clamp: a large residual is legitimate here
         % (the debounced quiet window can open with a real ~0.1 rad
         % backlog), but a single 0.2+ rad snap still outruns the
-        % controller's tilt response -- the legacy corrector's
-        % 0.5 rad/s rate clamp existed for the same reason.  Bounded
-        % steps reconverge a 0.1 rad error in ~4 samples of quiet.
+        % controller's tilt response.  Bounded steps reconverge a 0.1 rad
+        % error in ~4 samples of quiet.
         tiltStepNorm = norm(deltaState(1:3));
         tiltStepLimit = p.estimator.ekf.maxTiltStep;
         if tiltStepNorm > tiltStepLimit
@@ -375,13 +495,10 @@ if ekfEnabled
         identityKH = eye(5) - kalmanGain*measurementJacobian;
         ekfCovariance = identityKH*ekfCovariance*identityKH' + ...
             kalmanGain*measurementNoise*kalmanGain';
-        % Attitude-covariance floor: a balancing chassis re-tilts at
-        % any moment (the plant genuinely violates the constant-tilt
-        % assumption every control cycle), so the covariance is not
-        % allowed to collapse to the sensor-noise floor -- the Kalman
-        % gain would die and the estimate would lag real excursions
-        % ~2x (measured).  The floor holds the correction bandwidth
-        % near the legacy corrector's ~0.4 s equivalent.
+        % Small covariance floor only: gyro process noise now carries the
+        % bandwidth needed for real motion.  The former 5 mrad floor made
+        % vibration injection dominate the gravity reference and is not
+        % restored (#23).
         for diagIndex = 1:3
             ekfCovariance(diagIndex, diagIndex) = max( ...
                 ekfCovariance(diagIndex, diagIndex), ...
@@ -456,20 +573,42 @@ else
     thresholdScale = 1;
 end
 
-wheelRateLow = max(abs(wheelRate)) <= thresholdScale* ...
-    p.estimator.biasWheelRateThreshold;
-accelerationNormNominal = abs(accelerationNorm - p.gravity) <= ...
-    thresholdScale*p.estimator.biasAccelNormThreshold;
-rollPitchRateLow = hypot(gyroBody(1), gyroBody(2)) <= ...
-    thresholdScale*p.estimator.biasRollPitchRateThreshold;
-yawRateLow = abs(gyroBody(3)) <= thresholdScale* ...
-    p.estimator.biasYawRateThreshold;
-qualificationCandidate = wheelRateLow && accelerationNormNominal && ...
-    rollPitchRateLow && yawRateLow;
+% Low-motion qualification uses the same window statistics as the
+% stillness witness.  A constant gyro offset is removed by the window
+% mean and therefore no longer consumes the qualification budget.  When
+% a complete quiet window is first observed, the qualification timer is
+% credited with the full window length: the statistic itself proves that
+% the entire trailing window was quiet, so restarting from zero would
+% double-count the debounce and postpone START unnecessarily.
+wheelNetLow = windowReady && windowWheelZero && ...
+    max(abs(windowWheelNetDisplacement)) <= ...
+        thresholdScale*p.estimator.qualificationWheelNetDisplacement;
+gyroStdLow = windowReady && windowGyroStd <= thresholdScale* ...
+    p.estimator.qualificationGyroStdThreshold;
+accelNormStdLow = windowReady && windowAccelNormStd <= thresholdScale* ...
+    p.estimator.qualificationAccelNormStdThreshold;
+accelNormMeanLow = windowReady && ...
+    abs(windowAccelNormMean - p.gravity) <= thresholdScale* ...
+        p.estimator.biasAccelNormThreshold;
+% Mean-removed std cannot see a steady rotation (e.g. the assembly being
+% turned by hand in STANDBY without wheel motion).  Keep the yaw-rate
+% consistency gate on the window MEAN relative to the current bias, so
+% vibration still averages out but a constant yaw rate beyond the bias
+% range is never learned as bias.
+yawMeanLow = windowReady && ...
+    abs(windowGyroMean(3) - gyroBiasZPrevious) <= thresholdScale* ...
+        p.estimator.biasYawRateThreshold;
+qualificationCandidate = wheelNetLow && gyroStdLow && accelNormStdLow && ...
+    accelNormMeanLow && yawMeanLow;
 
 if qualificationCandidate
-    qualificationTime = min(qualificationTimePrevious + dt, ...
-        p.estimator.biasQualificationTime);
+    if qualificationTimePrevious == 0
+        qualificationTime = min(p.estimator.qualificationWindowTime, ...
+            p.estimator.biasQualificationTime);
+    else
+        qualificationTime = min(qualificationTimePrevious + dt, ...
+            p.estimator.biasQualificationTime);
+    end
 else
     qualificationTime = 0;
 end
@@ -488,8 +627,19 @@ nextState = [quaternion; velocityWorld; ballRateWorld; ...
     relativePositionBody; gyroBiasZ; qualificationTime];
 estimate = [yaw; gyroBody; velocityWorld(1:2); ballRateWorld; ...
     relativePositionBody];
+if ekfEnabled && ~isempty(vibrationNormLpf)
+    vibrationLevelOutput = vibrationNormLpf;
+    measurementNoiseMultiplierOutput = measurementNoiseMultiplier;
+    gateRejectionRateOutput = gateRejectionRateLpf;
+else
+    vibrationLevelOutput = 0;
+    measurementNoiseMultiplierOutput = 1;
+    gateRejectionRateOutput = 0;
+end
 diagnostics = [accelerationWorld; gyroBiasZ; ...
-    double(biasLearningEnabled); qualificationTime];
+    double(biasLearningEnabled); qualificationTime; ...
+    vibrationLevelOutput; measurementNoiseMultiplierOutput; ...
+    gateRejectionRateOutput; double(qualificationCandidate)];
 end
 
 function matrix = skewMatrix(vector)
@@ -532,4 +682,52 @@ pitch = asin(min(max(-rotation(3, 1), -1), 1));
 roll = atan2(rotation(3, 2), rotation(3, 3));
 yaw = atan2(rotation(2, 1), rotation(1, 1));
 euler = [roll; pitch; yaw];
+end
+
+function [ready, gyroStd, accelNormStd, wheelNetDisplacement, accelMean, ...
+    accelVariance, accelNormMean, wheelZero, gyroMean] = ...
+    estimatorWindowStatistics(windowAccel, windowGyro, ...
+    windowAccelNormHistory, windowWheel, latestIndex, sampleCount, ...
+    windowSamples, capacity, dt)
+%ESTIMATORWINDOWSTATISTICS Statistics over the newest circular samples.
+ready = sampleCount >= windowSamples;
+gyroStd = inf;
+accelNormStd = inf;
+wheelNetDisplacement = inf(1, 3);
+accelMean = zeros(3, 1);
+accelVariance = inf;
+accelNormMean = inf;
+wheelZero = false;
+gyroMean = inf(3, 1);
+if ~ready
+    return;
+end
+indices = latestIndex:-1:latestIndex - windowSamples + 1;
+indices = mod(indices - 1, capacity) + 1;
+gyroWindow = windowGyro(indices, :);
+accelWindow = windowAccel(indices, :);
+accelNormWindow = windowAccelNormHistory(indices);
+wheelWindow = windowWheel(indices, :);
+gyroStd = sqrt(sum(var(gyroWindow, 0, 1)));
+gyroMean = mean(gyroWindow, 1).';
+accelNormStd = std(accelNormWindow, 0, 1);
+accelNormMean = mean(accelNormWindow);
+wheelNetDisplacement = sum(wheelWindow, 1)*dt;
+wheelZero = ~any(wheelWindow(:) ~= 0);
+accelMean = mean(accelWindow, 1).';
+accelVariance = sum(var(accelWindow, 0, 1));
+end
+
+function quaternion = eulerToQuaternion(roll, pitch, yaw)
+% ZYX Euler to [w; x; y; z], matching rotationToEuler above.
+cr = cos(roll/2);
+sr = sin(roll/2);
+cp = cos(pitch/2);
+sp = sin(pitch/2);
+cy = cos(yaw/2);
+sy = sin(yaw/2);
+quaternion = [cr*cp*cy + sr*sp*sy; ...
+    sr*cp*cy - cr*sp*sy; ...
+    cr*sp*cy + sr*cp*sy; ...
+    cr*cp*sy - sr*sp*cy];
 end

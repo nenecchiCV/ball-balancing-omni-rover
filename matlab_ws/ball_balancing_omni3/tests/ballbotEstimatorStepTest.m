@@ -182,7 +182,7 @@ classdef ballbotEstimatorStepTest < matlab.unittest.TestCase
 
             testCase.verifySize(state, [14, 1]);
             testCase.verifySize(estimate, [13, 1]);
-            testCase.verifySize(diagnostics, [6, 1]);
+            testCase.verifySize(diagnostics, [10, 1]);
             testCase.verifyEqual(estimate, zeros(13, 1), ...
                 AbsTol=1.0e-10);
             testCase.verifyEqual(motorOutput(1:3), zeros(3, 1), ...
@@ -203,8 +203,122 @@ classdef ballbotEstimatorStepTest < matlab.unittest.TestCase
             testCase.verifyEqual(output(28), 0, AbsTol=1.0e-12);
             testCase.verifyEqual(output(29:31), diagnostics(4:6), ...
                 AbsTol=1.0e-12);
-            testCase.verifyEqual(diagnostics(7:10), zeros(4, 1), ...
+            testCase.verifyEqual(diagnostics(7), 0, AbsTol=1.0e-12);
+            testCase.verifyEqual(diagnostics(8), 1, AbsTol=1.0e-12);
+            testCase.verifyEqual(diagnostics(9:10), zeros(2, 1), ...
                 AbsTol=1.0e-12);
+        end
+
+        function testConstantGyroOffsetDoesNotBlockQualification(testCase)
+            p = ballbotParameters;
+            state = ballbotEstimatorInitialState;
+            % 0.03 rad/s exceeds the former instantaneous 0.02 rad/s
+            % stillness threshold but is a constant zero-rate offset, so
+            % mean-removed window statistics must still qualify.
+            imu = ballbotEstimatorStepTest.stationaryImu(p, 0.03);
+
+            state = ballbotEstimatorStepTest.runSamples( ...
+                state, imu, zeros(3, 1), p, 1000);
+
+            testCase.verifyEqual(state(14), p.estimator.biasQualificationTime, ...
+                AbsTol=1.0e-12);
+        end
+
+        function testSteadyYawRotationPreventsQualification(testCase)
+            p = ballbotParameters;
+            state = ballbotEstimatorInitialState;
+            % A constant yaw rate has zero mean-removed std, so only the
+            % window-mean gate can stop it from being learned as bias.
+            imu = ballbotEstimatorStepTest.stationaryImu(p, 0.12);
+
+            state = ballbotEstimatorStepTest.runSamples( ...
+                state, imu, zeros(3, 1), p, 1000);
+
+            testCase.verifyEqual(state(14), 0, AbsTol=1.0e-12);
+            testCase.verifyEqual(state(13), 0, AbsTol=1.0e-12);
+        end
+
+        function testWindowLongerThanCapacityErrors(testCase)
+            p = ballbotParameters;
+            p.estimator.qualificationWindowTime = 2.0;
+            state = ballbotEstimatorInitialState;
+            imu = ballbotEstimatorStepTest.stationaryImu(p, 0);
+
+            testCase.verifyError(@() ballbotEstimatorStep( ...
+                state, imu, zeros(3, 1), p), ...
+                'ballbot:EstimatorStep:WindowTooLong');
+        end
+
+        function testVibrationStatisticsPreventQualification(testCase)
+            p = ballbotParameters;
+            state = ballbotEstimatorInitialState;
+            dt = p.estimator.sampleTime;
+            sampleCount = round(2/dt);
+            time = (0:sampleCount - 1)'*dt;
+            imuBase = ballbotEstimatorStepTest.stationaryImu(p, 0);
+
+            for sampleIndex = 1:sampleCount
+                imu = imuBase;
+                imu(4) = imu(4) + 0.12*sin(2*pi*3*time(sampleIndex));
+                imu(1) = imu(1) + 0.8*sin(2*pi*2*time(sampleIndex));
+                state = ballbotEstimatorStep( ...
+                    state, imu, zeros(3, 1), p);
+            end
+
+            testCase.verifyEqual(state(14), 0, AbsTol=1.0e-12);
+        end
+
+        function testWindowedInitialSeedUnderVibration(testCase)
+            p = ballbotParameters;
+            p.estimator.initialSeedEnabled = true;
+            state = ballbotEstimatorInitialState;
+            dt = p.estimator.sampleTime;
+            sampleCount = round(1.2/dt);
+            time = (0:sampleCount - 1)'*dt;
+            roll = deg2rad(2);
+
+            for sampleIndex = 1:sampleCount
+                imu = [0; p.gravity*sin(roll); p.gravity*cos(roll); 0; 0; 0];
+                imu(1) = imu(1) + 0.35*sin(2*pi*2*time(sampleIndex));
+                imu(3) = imu(3) + 0.20*sin(2*pi*2.7*time(sampleIndex));
+                [state, estimate] = ballbotEstimatorStep( ...
+                    state, imu, zeros(3, 1), p);
+            end
+
+            testCase.verifyLessThan(abs(estimate(1) - roll), deg2rad(0.5));
+        end
+
+        function testAdaptiveNoiseDiagnosticsRespondToVibration(testCase)
+            p = ballbotParameters;
+            state = ballbotEstimatorInitialState;
+            dt = p.estimator.sampleTime;
+            sampleCount = round(1.5/dt);
+            time = (0:sampleCount - 1)'*dt;
+            diagnostics = zeros(10, 1);
+
+            for sampleIndex = 1:sampleCount
+                imu = ballbotEstimatorStepTest.stationaryImu(p, 0);
+                imu(1) = imu(1) + 1.0*sin(2*pi*4*time(sampleIndex));
+                imu(3) = imu(3) + 0.4*sin(2*pi*3*time(sampleIndex));
+                [state, ~, diagnostics] = ballbotEstimatorStep( ...
+                    state, imu, zeros(3, 1), p); %#ok<ASGLU>
+            end
+
+            testCase.verifyGreaterThan(diagnostics(7), 0.01);
+            testCase.verifyGreaterThan(diagnostics(8), 1);
+            testCase.verifySize(diagnostics, [10, 1]);
+        end
+
+        function testStartOperationPreservesAttitudeAndQualification(testCase)
+            state = (1:14).';
+            state(1:4) = [0.9; 0.1; 0.2; 0.3];
+            state(1:4) = state(1:4)/norm(state(1:4));
+
+            nextState = ballbotEstimatorStartOperationState(state);
+
+            testCase.verifyEqual(nextState(1:4), state(1:4), AbsTol=1.0e-12);
+            testCase.verifyEqual(nextState(5:12), zeros(8, 1), AbsTol=0);
+            testCase.verifyEqual(nextState(13:14), state(13:14), AbsTol=0);
         end
 
         function testYawStartupGuardLatchesAfterConvergence(testCase)

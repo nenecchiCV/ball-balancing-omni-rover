@@ -111,6 +111,7 @@ LQIゲインは `ballbotRobustTorqueGains` が設計します。実測トルク�
 | `ballbotWheelRateFromDisplacement.m` | `Controller/WheelSpeedSensing` | 車輪回転変位を5 ms後退差分して回転速度を算出 |
 | `ballbotEstimatorStep.m` / `ballbotEstimatorUpdate.m` | `Controller/StateEstimator` | IMU・エンコーダー融合、ボール回転・相対位置・ヨー軸ジャイロバイアス推定 |
 | `ballbotEstimatorInitialState.m` | 初期値式 | 推定器14状態の初期値 |
+| `ballbotEstimatorStartOperationState.m` | START遷移 | 姿勢・バイアス・資格を保持し並進/積分状態のみクリア |
 | `ballbotCaptureRead.m` / `ballbotCaptureAlign.m` | オフライン解析 | issue-15 `bbimu` キャプチャの厳密検証・SI変換・欠落検出・IMU/context時刻整列 |
 | `ballbotVibrationAnalyze.m` | オフライン解析 | Welch PSD・スペクトログラム・帯域RMS・200Hz単純間引き折り返し推定・車輪速度次数追従 |
 | `ballbotZeroPhaseLowpass.m` | オフライン解析 | 対称FIRによるゼロ位相ローパス（Toolbox非依存） |
