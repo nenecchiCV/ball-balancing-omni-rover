@@ -174,7 +174,7 @@ end
 clear ballbotEstimatorStep
 states = zeros(sampleCount, 14);
 estimates = zeros(sampleCount, 13);
-diagnostics = zeros(sampleCount, 6);
+diagnostics = zeros(sampleCount, 10);
 for sampleIndex = 1:sampleCount
     imuVector = imuSamples(sampleIndex, :).';
     wheelVector = wheelRate(sampleIndex, :).';
