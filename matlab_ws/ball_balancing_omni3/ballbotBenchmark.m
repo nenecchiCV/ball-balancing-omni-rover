@@ -54,6 +54,26 @@ if nargin < 5 || isempty(modelName)
     modelName = 'ball_balancing_omni3_multibody_lqi_rev1';
 end
 model = modelName;
+% Sequential-run isolation: persistent state inside the interpreted
+% MATLAB Fcn blocks survives `clear functions` while a compiled model
+% holds the functions, and silently corrupts every run after the first
+% in a process (measured: identical vibrationE2 inputs survive a fresh
+% run but fall at 3.2 s in every later run of the same process).
+% Closing the model releases the hold so the clear below actually
+% resets; the model is reloaded by the sim config at the cost of a
+% recompile, which is small next to the solve.  Both rev models share
+% the interpreted estimator/controller functions and the parameter build
+% loads rev1 even for rev2 runs, so both must be closed; closing only
+% the target model leaves the other one holding the locks and the
+% corruption in place.  The runtime augmentation is re-applied below on
+% every run, so discarding the in-memory models loses nothing.
+for mdl = {'ball_balancing_omni3_multibody_lqi_rev1', ...
+        'ball_balancing_omni3_multibody_lqi_rev2'}
+    if bdIsLoaded(mdl{1})
+        close_system(mdl{1}, 0);
+    end
+end
+clear functions
 ballbotRev1SimConfig(model);
 % Overrides prefixed 'design.' are chassis-design knobs consumed BEFORE
 % the geometry/gain derivations (contactLatitude, ball.radius, ...);
@@ -215,6 +235,12 @@ switch scenario
             vibrationEnvironment = 'E3';
         end
         p.vibration = ballbotVibrationParameters(vibrationEnvironment);
+        % Vibration-corrupted calibration leaves the datasheet-level
+        % gyro bias uncompensated (see ballbotVibrationParameters); the
+        % correction deadlock plus biased open-loop integration is the
+        % dominant real-machine failure path.  Overrides can still
+        % replace p.imu.gyroBias afterwards for sweep points.
+        p.imu.gyroBias = p.vibration.sensorResidualGyroBias;
         p.command.cyclesEnabled = false;
         p.command.velocityWorld = [0; 0];
         p.command.yawRate = 0;
@@ -230,6 +256,13 @@ switch scenario
 end
 for i = 1:numel(ov)
     pair = ov{i};
+    if strcmp(pair{1}, 'stopTime')
+        % Duration probe escape hatch: vibration acceptance needs
+        % minute-scale exposure, which the nominal 10/15 s scenarios
+        % do not reach.  This is not a parameter field.
+        stopTime = pair{2};
+        continue
+    end
     f = strsplit(pair{1}, '.');
     switch numel(f)
         case 1, p.(f{1}) = pair{2};
