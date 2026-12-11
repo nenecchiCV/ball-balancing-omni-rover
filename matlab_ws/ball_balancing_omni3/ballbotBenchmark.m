@@ -70,6 +70,16 @@ model = modelName;
 for mdl = {'ball_balancing_omni3_multibody_lqi_rev1', ...
         'ball_balancing_omni3_multibody_lqi_rev2'}
     if bdIsLoaded(mdl{1})
+        % The benchmark's own runtime augmentation dirties the loaded
+        % model, so dirtiness alone is expected; a dirty model that is
+        % open in an editor window may also hold the user's own edits.
+        if strcmp(get_param(mdl{1}, 'Open'), 'on') && ...
+                strcmp(get_param(mdl{1}, 'Dirty'), 'on')
+            warning('ballbotBenchmark:discardingUnsavedModel', ...
+                ['Closing %s without saving for run isolation; ' ...
+                'unsaved edits in the open editor are discarded.'], ...
+                mdl{1});
+        end
         close_system(mdl{1}, 0);
     end
 end
@@ -91,6 +101,7 @@ ov = ov(keep);
 p = ballbotRev1Parameters([], sampleTime, design);
 
 stopTime = 5;
+applyResidualGyroBias = false;
 switch scenario
     case 'hold'
         p.command.cyclesEnabled = false;
@@ -235,12 +246,9 @@ switch scenario
             vibrationEnvironment = 'E3';
         end
         p.vibration = ballbotVibrationParameters(vibrationEnvironment);
-        % Vibration-corrupted calibration leaves the datasheet-level
-        % gyro bias uncompensated (see ballbotVibrationParameters); the
-        % correction deadlock plus biased open-loop integration is the
-        % dominant real-machine failure path.  Overrides can still
-        % replace p.imu.gyroBias afterwards for sweep points.
-        p.imu.gyroBias = p.vibration.sensorResidualGyroBias;
+        % The class residual gyro bias is applied to p.imu.gyroBias
+        % after the overrides below (see applyResidualGyroBias).
+        applyResidualGyroBias = true;
         p.command.cyclesEnabled = false;
         p.command.velocityWorld = [0; 0];
         p.command.yawRate = 0;
@@ -271,6 +279,16 @@ for i = 1:numel(ov)
         case 4, p.(f{1}).(f{2}).(f{3}).(f{4}) = pair{2};
         otherwise, error('override path too deep: %s', pair{1});
     end
+end
+% Vibration-corrupted calibration leaves the datasheet-level gyro bias
+% uncompensated (see ballbotVibrationParameters); the correction
+% deadlock plus biased open-loop integration is the dominant
+% real-machine failure path.  Applying it after the overrides lets a
+% sweep scale either vibration.sensorResidualGyroBias (same knob as
+% fastsim) or set imu.gyroBias directly, which takes precedence.
+if applyResidualGyroBias && ...
+        ~any(cellfun(@(pair) strcmp(pair{1}, 'imu.gyroBias'), ov))
+    p.imu.gyroBias = p.vibration.sensorResidualGyroBias;
 end
 % Re-apply the runtime plant augmentation AFTER overrides: ov can touch
 % augment-consumed fields (payload.lateralOffset, friction flags) that

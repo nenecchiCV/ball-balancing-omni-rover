@@ -208,7 +208,7 @@ flowchart LR
 
 #### スイープ範囲（ロバスト評価）
 
-文献値・設計仮定の不確かさをカバーするため、名義点に加えて一次元コーナーを実行する。スイープは `ballbotBenchmark` のオーバーライド引数で指定できる（例: `{'vibration.floor.horizontalImpulseVelocity', 0.012}`。バイアスは `{'imu.gyroBias', ...}` を直接指定する）。
+文献値・設計仮定の不確かさをカバーするため、名義点に加えて一次元コーナーを実行する。スイープは `ballbotBenchmark` のオーバーライド引数で指定できる（例: `{'vibration.floor.horizontalImpulseVelocity', 0.012}`。バイアスは `{'vibration.sensorResidualGyroBias', ...}` で環境クラスの残差を置き換えるか、`{'imu.gyroBias', ...}` で直接指定する。両方を指定した場合は `imu.gyroBias` が優先される）。
 
 | 軸 | スイープ点 | 根拠 |
 |---|---|---|

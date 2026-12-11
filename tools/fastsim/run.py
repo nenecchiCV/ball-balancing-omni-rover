@@ -150,11 +150,13 @@ def run(t_final=60.0, speed=0.306, n_cycles=3, wheel_meas="bdiff",
         # Vibration-corrupted calibration leaves the datasheet-level
         # gyro bias uncompensated (ballbotVibrationParameters.m); the
         # class residual overrides the quiet-calibrated zero default on
-        # a private copy so the global params stay untouched.
+        # a private copy so the global params stay untouched.  A zero
+        # residual (E0) keeps any configured P.imu gyroBias, matching
+        # the MATLAB benchmark where only vibration classes set it.
         imu_params = dict(P.imu)
         residual = np.asarray(
             vib.get("sensorResidualGyroBias", np.zeros(3)), dtype=float)
-        if residual.shape == (3,):
+        if residual.shape == (3,) and np.any(residual):
             imu_params["gyroBias"] = residual
         sensor = V.MultiRateImu(imu_params, vib, P.Ts,
                                 noise_seed_offset=0 if seed is None else seed)
