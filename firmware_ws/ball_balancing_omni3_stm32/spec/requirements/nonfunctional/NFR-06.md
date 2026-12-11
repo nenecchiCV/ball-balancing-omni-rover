@@ -56,3 +56,7 @@
 ## 測定方法
 
 [vibration_acceptance.md](../../test/vibration_acceptance.md) の環境計測・受入試験・ログ集計を実施し、クラス別の合否・傾斜推定誤差・連続倒立時間・転倒回数・成立時間・移動シナリオ結果を `spec/test/results/` へ保存する。
+
+## シミュレーション事前検証
+
+実機受入の前段として、MATLAB 正本の振動環境シナリオ（`vibrationE1/E2/E3`）で推定・制御の耐性を検証する。環境クラス名義値・スイープ範囲・合格条件は [検証計画書 §5.8](../../../../../specs/hardware_design/controll/ball_balancing_omnirover3wd/ball_balancing_omnirover3wd-test-plan.md) が規定する。シミュレーション側の名義ストレスは本要求の暫定目標帯より保守側（強い）に設定してあり、環境再現の不確かさを設計余裕として吸収する意図である。#20 の実環境計測でクラス振動レベルが確定した際は、シナリオ名義値を同じ根拠で校正し直す。

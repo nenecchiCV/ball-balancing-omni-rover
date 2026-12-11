@@ -327,6 +327,11 @@ def vibration_params(environment="E0"):
     E2 close walking/running and household impacts; E3 E1 floor plus
     maximum-speed self-excitation.  Units are SI (see
     ballbotVibrationParameters.m).
+
+    sensorResidualGyroBias is the uncompensated gyro zero-rate offset
+    the environment leaves behind after vibration-corrupted calibration
+    (LSM6DSO datasheet zero-rate offset +/-1 dps per axis).  E0 keeps
+    the zero residual of successful quiet calibration.
     """
     env = str(environment).upper()
     vib = dict(
@@ -358,12 +363,14 @@ def vibration_params(environment="E0"):
             accelBody=np.zeros((0, 3)), gyroBody=np.zeros((0, 3)),
             accelWorld=np.zeros((0, 3)), loop=False, meanRemoval=False,
             scale=1.0, plantCouplingEnabled=True),
+        sensorResidualGyroBias=np.zeros(3),
     )
     if env == "E0":
         pass
     elif env == "E1":
         vib["floor"]["enabled"] = True
         vib["broadband"]["enabled"] = True
+        vib["sensorResidualGyroBias"] = 0.015 * np.ones(3)
     elif env == "E2":
         vib["floor"].update(
             enabled=True, stepRateHz=2.2,
@@ -373,10 +380,12 @@ def vibration_params(environment="E0"):
             verticalNaturalFrequencyHz=24.0,
             horizontalQ=7.0, verticalQ=8.0)
         vib["broadband"].update(enabled=True, noiseDensity=0.008)
+        vib["sensorResidualGyroBias"] = 0.015 * np.ones(3)
     elif env == "E3":
         vib["floor"]["enabled"] = True
         vib["broadband"].update(enabled=True, noiseDensity=0.006)
         vib["self"]["enabled"] = True
+        vib["sensorResidualGyroBias"] = 0.015 * np.ones(3)
     else:
         raise ValueError(f"unknown vibration environment {environment}")
     return vib

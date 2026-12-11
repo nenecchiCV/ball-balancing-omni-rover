@@ -37,6 +37,10 @@ class VibrationModelTest(unittest.TestCase):
         self.assertGreater(e2["broadband"]["noiseDensity"],
                            e1["broadband"]["noiseDensity"])
         self.assertTrue(e3["self"]["enabled"])
+        np.testing.assert_allclose(e0["sensorResidualGyroBias"], np.zeros(3))
+        for env in (e1, e2, e3):
+            np.testing.assert_allclose(
+                env["sensorResidualGyroBias"], 0.015*np.ones(3))
 
     def test_floor_waveform_matches_matlab_reference(self):
         vib = P.vibration_params("E1")

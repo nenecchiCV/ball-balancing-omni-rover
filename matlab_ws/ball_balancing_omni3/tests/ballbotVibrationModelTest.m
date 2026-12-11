@@ -26,6 +26,16 @@ classdef ballbotVibrationModelTest < matlab.unittest.TestCase
                 e1.broadband.noiseDensity);
             testCase.verifyTrue(e3.self.enabled);
             testCase.verifyEqual(e3.environment, 'E3');
+
+            % Residual gyro bias: quiet E0 calibrates cleanly, while
+            % the vibration classes carry the datasheet-derived
+            % uncompensated residual (86% of the LSM6DSO +/-1 dps
+            % zero-rate offset).
+            testCase.verifyEqual(e0.sensorResidualGyroBias, zeros(3, 1));
+            for env = {e1, e2, e3}
+                testCase.verifyEqual(env{1}.sensorResidualGyroBias, ...
+                    0.015*ones(3, 1), AbsTol=1.0e-15);
+            end
         end
 
         function testFloorWaveformIsTimeDeterministic(testCase)

@@ -94,6 +94,20 @@ vibration.playback = struct( ...
     'scale', 1.0, ...
     'plantCouplingEnabled', true);
 
+% Residual gyro bias after vibration-corrupted calibration [rad/s].
+% This is not a vibration source but a sensing consequence of the
+% environment class: the LSM6DSO datasheet zero-rate offset is +/-1 dps
+% (0.0175 rad/s) per axis, and the stillness-gated calibration cannot
+% converge while the floor shakes (the real machine either never leaves
+% CALIBRATE or latches a noise-corrupted bias).  Closed-loop scenarios
+% apply this value to p.imu.gyroBias so the estimator faces the
+% uncompensated residual the real machine carries under vibration.  E0
+% keeps the ideal zero residual because quiet calibration succeeds.
+% 0.015 rad/s per axis is 86% of the datasheet worst-case offset, a
+% conservative but physically plausible residual; the acceptance sweep
+% scales it to cover the uncertain compensation quality.
+vibration.sensorResidualGyroBias = zeros(3, 1);
+
 switch environment
     case 'E0'
         % Quiet rigid-floor reference: sources remain off, while the
@@ -101,6 +115,7 @@ switch environment
     case 'E1'
         vibration.floor.enabled = true;
         vibration.broadband.enabled = true;
+        vibration.sensorResidualGyroBias = 0.015*ones(3, 1);
     case 'E2'
         vibration.floor.enabled = true;
         vibration.floor.stepRateHz = 2.2;
@@ -112,11 +127,13 @@ switch environment
         vibration.floor.verticalQ = 8.0;
         vibration.broadband.enabled = true;
         vibration.broadband.noiseDensity = 0.008;
+        vibration.sensorResidualGyroBias = 0.015*ones(3, 1);
     case 'E3'
         vibration.floor.enabled = true;
         vibration.broadband.enabled = true;
         vibration.broadband.noiseDensity = 0.006;
         vibration.self.enabled = true;
+        vibration.sensorResidualGyroBias = 0.015*ones(3, 1);
     otherwise
         error('ballbotVibrationParameters:unknownEnvironment', ...
             'unknown vibration environment %s', environment);
