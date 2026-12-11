@@ -147,7 +147,16 @@ def run(t_final=60.0, speed=0.306, n_cycles=3, wheel_meas="bdiff",
     sensor = None
     if sensor_enabled and P.imu.get("enabled", True) and \
             P.imu.get("multiRateEnabled", True):
-        sensor = V.MultiRateImu(P.imu, vib, P.Ts,
+        # Vibration-corrupted calibration leaves the datasheet-level
+        # gyro bias uncompensated (ballbotVibrationParameters.m); the
+        # class residual overrides the quiet-calibrated zero default on
+        # a private copy so the global params stay untouched.
+        imu_params = dict(P.imu)
+        residual = np.asarray(
+            vib.get("sensorResidualGyroBias", np.zeros(3)), dtype=float)
+        if residual.shape == (3,):
+            imu_params["gyroBias"] = residual
+        sensor = V.MultiRateImu(imu_params, vib, P.Ts,
                                 noise_seed_offset=0 if seed is None else seed)
 
     x = M.initial_state(tilt0=tilt0)
